@@ -28,15 +28,15 @@ public:
         this->clock += e;
         this->sigma -= e;
 
-        bool forcedExtinguish = false;
+        //   Drop rule (v1): water raises 1-hour dead fuel moisture, no instant extinguish.
+        //   depth (kg/m²)   = litres / 900          (30 m cell; 1 mm water = 1 kg/m²)
+        //   fuelLoad        = 1-h fuel load of this cell's fuel model (kg/m²)
+        //   moistureOneHour = min(35, moistureOneHour + 0.3 * depth / fuelLoad * 100)
         for (const CellCommand& cmd : commandIn->getBag())
         {
             if (cmd.targetCellId == this->id)
             {
-                state.ignited = false;
-                state.ignitionTime = std::numeric_limits<double>::infinity();
-                state.sigma = 0.0;
-                forcedExtinguish = true;
+                state.moistureOneHour = wetFineFuel(state, cmd.litresDropped);
             }
         }
 
@@ -45,14 +45,28 @@ public:
             this->neighborhood.at(msg->cellId).state = msg->state;
         }
 
-        State nextState = forcedExtinguish ? state : localComputation(state, this->neighborhood);
-        if (forcedExtinguish || nextState != state)
+        State nextState = localComputation(state, this->neighborhood);
+        if (nextState != state)
         {
             this->outputQueue->addToQueue(nextState, this->clock + outputDelay(nextState));
             this->sigma = this->outputQueue->nextTime() - this->clock;
         }
         state = nextState;
     }
+
+    double wetFineFuel(const State& s, double litres)const
+    {
+        const double cellArea   = 900.0;  // m², 30 m cell
+        const double absorption = 0.3;
+        const double cap        = 35.0;   // %
+
+        FuelModels fuelModels;
+        double fuelLoad = fuelModels.getFuelLoadOneHour(s.fuelModelNumber, LoadingUnits::KilogramsPerSquareMeter);
+        double depth    = litres / cellArea;
+        double wetted   = s.moistureOneHour + absorption * depth / fuelLoad * 100;
+        return std::min(cap, wetted);
+    }
+
 
     [[nodiscard]] State localComputation(State state, const std::unordered_map<
         std::string, cadmium::celldevs::NeighborData<State, double>>& neighborhood) const override
