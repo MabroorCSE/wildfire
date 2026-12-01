@@ -28,10 +28,9 @@ public:
         this->clock += e;
         this->sigma -= e;
 
-        //   Drop rule (v1): water raises 1-hour dead fuel moisture, no instant extinguish.
-        //   depth (kg/m²)   = litres / 900          (30 m cell; 1 mm water = 1 kg/m²)
-        //   fuelLoad        = 1-h fuel load of this cell's fuel model (kg/m²)
-        //   moistureOneHour = min(35, moistureOneHour + 0.3 * depth / fuelLoad * 100)
+        //   Drop rule: water raises 1-hour dead fuel moisture, no instant extinguish.
+        //   FFMC rain-wetting (Van Wagner & Pickett 1985), scaled from 0.25 kg/m² to this fuel's 1-h load.
+        //   See wetFineFuel() below.
         for (const CellCommand& cmd : commandIn->getBag())
         {
             if (cmd.targetCellId == this->id)
@@ -54,19 +53,28 @@ public:
         state = nextState;
     }
 
-    double wetFineFuel(const State& s, double litres)const
+    //Returns the cell's new 1-hour moisture (%) after `litres` of water land on it.
+    double wetFineFuel(const State& s, double litres) const
     {
-        const double cellArea   = 900.0;  // m², 30 m cell
-        const double absorption = 0.3;
-        const double cap        = 35.0;   // %
+        const double cellArea       = 900.0;   // m², 30 m cell
+        const double interceptionMm = 0.5;     // mm, the canopy catches the first 0.5 mm
+        const double ffmcFuelLoad   = 0.25;    // kg/m², fine-fuel load FFMC was calibrated on
+        const double maxMoisture    = 250.0;   // %, FFMC upper limit
 
         FuelModels fuelModels;
         double fuelLoad = fuelModels.getFuelLoadOneHour(s.fuelModelNumber, LoadingUnits::KilogramsPerSquareMeter);
-        double depth    = litres / cellArea;
-        double wetted   = s.moistureOneHour + absorption * depth / fuelLoad * 100;
-        return std::min(cap, wetted);
-    }
+        if (fuelLoad <= 0.0) return s.moistureOneHour;     // non-burnable fuel (no 1-h load): nothing to wet
 
+        double depth = litres / cellArea;                  // mm  (d = V/A; 1 L on 1 m² = 1 mm)
+        double rf    = depth - interceptionMm;             // rain that gets past the canopy
+        if (rf <= 0.0) return s.moistureOneHour;           // too little water to reach the fuel
+
+        double m0 = s.moistureOneHour;
+        double dm = 42.5 * rf * std::exp(-100.0 / (251.0 - m0))
+                    * (1.0 - std::exp(-6.93 / rf));        // FFMC rain-wetting rise (published constants)
+        dm *= ffmcFuelLoad / fuelLoad;                     // scale to this fuel's 1-h load
+        return std::min(maxMoisture, m0 + dm);             // the m0 > 150 term is left out; we start at 5 %
+    }
 
     [[nodiscard]] State localComputation(State state, const std::unordered_map<
         std::string, cadmium::celldevs::NeighborData<State, double>>& neighborhood) const override
