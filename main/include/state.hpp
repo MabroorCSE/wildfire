@@ -3,6 +3,7 @@
 #pragma once
 
 #include <iostream>
+#include <limits>
 #include <string>
 #include <behave/surface.h>
 #include <behave/fuelModels.h>
@@ -65,6 +66,8 @@ inline std::ostream& operator<<(std::ostream& os, const State& x)
 inline void from_json(const nlohmann::json& j, State& s)
 {
     s.ignited = j.at("ignited");
+    //A cell that starts ignited has been burning since t = 0; neighbours count their wait from it (cell.hpp).
+    s.ignitionTime = s.ignited ? 0.0 : std::numeric_limits<double>::infinity();
     s.x = j.at("x");
     s.y = j.at("y");
     s.elevation = j.at("elevation");

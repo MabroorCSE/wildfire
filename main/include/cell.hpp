@@ -3,13 +3,13 @@
 #pragma once
 
 #include <cmath>
-#include <cfloat>
 #include <nlohmann/json.hpp>
 #include <cadmium/celldevs/asymm/cell.hpp>
 #include <cadmium/celldevs/asymm/config.hpp>
 #include <behave/surface.h>
 #include <behave/fuelModels.h>
 #include "cell_command.hpp"
+#include "spread.hpp"
 #include "state.hpp"
 
 class Cell : public cadmium::celldevs::AsymmCell<State, double>
@@ -91,9 +91,9 @@ public:
             state.sigma = 0.0;
             return state;
         }
-        //Recompute from scratch against the current neighborhood snapshot every time, rather than
-        //carrying the previous ignitionTime forward: otherwise, if the one neighbor that set it is
-        //later extinguished, this cell keeps counting down to a threat that no longer exists.
+        //Recompute from scratch against the current neighborhood every time, rather than carrying the
+        //previous ignitionTime forward, so a change (e.g. a drop that wets this cell) is taken into account.
+        //The time still counts from each neighbour's own ignition (below), so a recompute does not restart it.
         state.ignitionTime = std::numeric_limits<double>::infinity();
         state.willIgnite = false;
 
@@ -104,83 +104,33 @@ public:
             {
                 continue;
             }
-            //calculate neighbour distance, direction and elevation change relative to current cell
-            double deltaX = state.x - neighborData.state->x;
-            double deltaY = state.y - neighborData.state->y;
-            double direction = atan2(deltaX, deltaY) * 180.0 / M_PI;
-            double distance_btwn = sqrt(pow(deltaX,2) + pow(deltaY,2));
-            double elevation_change = state.elevation - neighborData.state->elevation;
-            double slope;
-            double aspect;
-            
-            // set aspect for which direction between the two center points is uphill
-            if (elevation_change < 0){
-                slope = -100*elevation_change/distance_btwn;
-                aspect = direction + 180;
-            }
-            else {
-                slope = 100*elevation_change/distance_btwn;
-                aspect = direction;
-            }
-
-            //Set parameters for the BehavePlus model
-            FuelModels fuelModels;
-            Surface surface(fuelModels);
-            surface.updateSurfaceInputsForTwoFuelModels(
-                neighborData.state->fuelModelNumber,
-                state.fuelModelNumber,
-                state.moistureOneHour, 
-                state.moistureTenHour, 
-                state.moistureHundredHour, 
-                state.moistureLiveHerbaceous, 
-                state.moistureLiveWoody, 
-                FractionUnits::Percent, 
-                neighborData.state->windSpeed,
-                SpeedUnits::KilometersPerHour, // windSpeedUnits
-                WindHeightInputMode::DirectMidflame, // windHeightInputMode
-                neighborData.state->windDirection,
-                WindAndSpreadOrientationMode::RelativeToNorth, // windAndSpreadOrientationMode
-                50.0, // firstFuelModelCoverage,
-                FractionUnits::Percent, // firstFuelModelCoverageUnits
-                TwoFuelModelsMethod::Arithmetic, // twoFuelModelMethod
-                slope,
-                SlopeUnits::Percent, // slopeUnits
-                aspect,
-                30.0, // canopyCover
-                FractionUnits::Percent, // canopyCoverUnits
-                10.0, // canopyHeight,
-                LengthUnits::Meters, // canopyHeightUnits,
-                40.0, // crownRatio,
-                FractionUnits::Percent // crownRatioUnits
-            );
-            //Calculate the spread rate
-            surface.doSurfaceRunInDirectionOfInterest(direction, SurfaceFireSpreadDirectionMode::FromIgnitionPoint);
-            const double spreadRate = surface.getSpreadRateInDirectionOfInterest(SpeedUnits::MetersPerSecond);
-            
-            //If the spread rate is not high enough, ignore it
-            if (spreadRate < DBL_EPSILON || spreadRate != spreadRate)
+            //spread rate, distance and direction from this burning neighbour (fire physics in spread.hpp)
+            const Spread spread = spreadBetween(*neighborData.state, state);
+            if (spread.rate == 0.0)
             {
                 continue;
             }
-            
+
             //Calculate how long it will take to spread to this cell
-            const double timeToWait = distance_btwn / spreadRate;
+            const double timeToWait = spread.distance / spread.rate;
+
+            //Count from when the neighbour ignited, not from now, so a wake-up (a drop, another neighbour
+            //igniting) does not restart the wait. Cells that start ignited have ignitionTime = 0 (state.hpp).
+            const double candidateIgnitionTime = neighborData.state->ignitionTime + timeToWait;
 
             //If the fire is going to spread from another cell faster, then keep that ignition time, recalculate the TA
-            if(state.ignitionTime < this->clock + timeToWait){
+            if (state.ignitionTime < candidateIgnitionTime)
+            {
                 state.sigma = std::max(state.ignitionTime - this->clock, 0.0);
                 continue;
             }
             //calculate new ignition time, set the spread rate and direction
-            state.ignitionTime =  this->clock + timeToWait;
-            state.rateOfSpread = spreadRate;
-            
-            //make the direction more readable for the log
-            if (direction<0){
-                direction = 360+direction;
-            }
-            state.spreadDir = (int)direction;
-            
+            state.ignitionTime = candidateIgnitionTime;
+            state.rateOfSpread = spread.rate;
+
+            //direction as 0-360 degrees, easier to read in the log
+            state.spreadDir = (int)(spread.direction < 0 ? 360 + spread.direction : spread.direction);
+
             //set the cell to waiting to ignite mode
             state.willIgnite = true;
             //passivate until ignition time
