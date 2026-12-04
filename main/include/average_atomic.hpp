@@ -20,10 +20,12 @@ struct AverageState
     double timeToNextSample;
     double percentCellsIgnited;
     double reward;
+    bool dispatchNext;   // true: the next event sends the pending orders; false: it takes a sample
 
-    explicit AverageState(double samplePeriod)
-        : lastStateByCell(), ignitedAsOfLastSample(), timeToNextSample(samplePeriod),
-          percentCellsIgnited(0.0), reward(0.0) {}
+    //Starts with a dispatch at dispatchDelay, so orders chosen at t = 0 go out right away.
+    explicit AverageState(double dispatchDelay)
+        : lastStateByCell(), ignitedAsOfLastSample(), timeToNextSample(dispatchDelay),
+          percentCellsIgnited(0.0), reward(0.0), dispatchNext(true) {}
 };
 
 inline std::ostream& operator<<(std::ostream& os, const AverageState& s)
@@ -64,8 +66,11 @@ inline size_t countNewlyIgnited(const std::unordered_set<std::string>& ignitedNo
 }
 
 //RL-environment side of the hybrid model. Tracks the full state of every cell, and recomputes
-//its summary (percent on fire, reward, resources) once per samplePeriod. requestAction() lets an
-//outside driver (see rl_environment.hpp) target any cell for extinguishing on the next sample.
+//its summary (percent on fire, reward) once per samplePeriod. requestActions() lets an outside
+//driver (see rl_environment.hpp) order drops on any cells.
+//Each period has two events: a sample at k * samplePeriod, then a dispatch dispatchDelay later that
+//sends the orders chosen after that sample. Without the dispatch, orders waited for the next sample,
+//so every drop landed one full samplePeriod late.
 class AverageAtomic : public cadmium::Atomic<AverageState>
 {
 public:
@@ -74,10 +79,14 @@ public:
     cadmium::Port<double> rewardOut;
     cadmium::Port<CellCommand> cellCommandOut;
     double samplePeriod;
+    //Gap between a sample and its dispatch. Not physical: it only has to be longer than the 1e-6 s
+    //that WildfireEnvironment::step() adds to each simulate() call, so the dispatch falls in the next
+    //step, after the driver has chosen its orders.
+    static constexpr double dispatchDelay = 1e-3;
     int cellsPerDecision;  // how many cells topDangerousCells() picks; change freely
 
     explicit AverageAtomic(const std::string& id, double samplePeriod = 3600.0, int cellsPerDecision = 1)
-        : cadmium::Atomic<AverageState>(id, AverageState(samplePeriod)),
+        : cadmium::Atomic<AverageState>(id, AverageState(dispatchDelay)),
           samplePeriod(samplePeriod), cellsPerDecision(cellsPerDecision)
     {
         cellStateIn = addInBigPort<cadmium::celldevs::CellStateMessage<std::string, State>>("cellStateIn");
@@ -131,12 +140,19 @@ public:
 
     void internalTransition(AverageState& s) const override
     {
+        if (s.dispatchNext)
+        {
+            pendingActions.clear();
+            s.dispatchNext = false;
+            s.timeToNextSample = samplePeriod - dispatchDelay;
+            return;
+        }
         auto ignitedNow = ignitedCellSet(s.lastStateByCell);
         s.reward = -static_cast<double>(countNewlyIgnited(ignitedNow, s.ignitedAsOfLastSample));
         s.percentCellsIgnited = computePercentIgnited(s.lastStateByCell, ignitedNow.size());
         s.ignitedAsOfLastSample = std::move(ignitedNow);
-        s.timeToNextSample = samplePeriod;
-        pendingActions.clear();
+        s.dispatchNext = true;
+        s.timeToNextSample = dispatchDelay;
     }
 
     void externalTransition(AverageState& s, double e) const override
@@ -150,13 +166,17 @@ public:
 
     void output(const AverageState& s) const override
     {
+        if (s.dispatchNext)
+        {
+            for (const auto& targetCellId : pendingActions)
+            {
+                cellCommandOut->addMessage(CellCommand{targetCellId});
+            }
+            return;
+        }
         auto ignitedNow = ignitedCellSet(s.lastStateByCell);
         percentIgnitedOut->addMessage(computePercentIgnited(s.lastStateByCell, ignitedNow.size()));
         rewardOut->addMessage(-static_cast<double>(countNewlyIgnited(ignitedNow, s.ignitedAsOfLastSample)));
-        for (const auto& targetCellId : pendingActions)
-        {
-            cellCommandOut->addMessage(CellCommand{targetCellId});
-        }
     }
 
     [[nodiscard]] double timeAdvance(const AverageState& s) const override
