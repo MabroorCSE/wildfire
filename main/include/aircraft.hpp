@@ -140,6 +140,9 @@ class Aircraft : public cadmium::Atomic<AircraftState>
             }
         }
 
+        //Where the aircraft is now (base while idle); used to forecast its arrival time at a target.
+        [[nodiscard]] std::pair<double, double> position() const { return {state.x, state.y}; }
+
         double dropVolume(const AircraftState& s) const{
             return std::min(dropAmount, s.waterLeft);
         }

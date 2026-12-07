@@ -12,20 +12,19 @@ import wildfire_env
 
 CONFIG_PATH = "config/train_medium_wind_small.json"
 SAMPLE_PERIOD = 1800.0
-EPISODES = 300
+EPISODES = 1
 STEPS_PER_EPISODE = 40
 LEARNING_RATE = 0.3
 DISCOUNT_FACTOR = 0.9
-EPSILON_START = 1.0
+EPSILON_START = 1.0 
 EPSILON_END = 0.05
 EPSILON_DECAY_EPISODES = 100
 PERCENT_BUCKET_SIZE = 5.0
 EXTINGUISH_BONUS = 0
-WATER_CAPACITY = 5
-REFILL_STEPS = 4
 CELLS_PER_DECISION = 1
 ROLLING_AVERAGE_WINDOW = 10
-POLICY = "learn"
+POLICY = "never"
+TARGETING = "front"   # "front": soonest cell still unburnt when the water lands; "burning": fastest burning cell (old)
 
 ACTION_NONE = 0
 ACTION_EXTINGUISH = 1
@@ -61,11 +60,11 @@ def bucket_label(bucket: int) -> str:
     return f"{low:.0f}-{high:.0f}%"
 
 def state_label(state: tuple) -> str:
-    bucket, water_left = state
-    return bucket_label(bucket) + ", " +f"water = {water_left:.0f}"
+    (bucket,) = state
+    return bucket_label(bucket)
 
-def make_state(bucket:int, water_left:int) -> tuple:
-    return (bucket, water_left)
+def make_state(bucket: int) -> tuple:
+    return (bucket,)
 
 
 def choose_action(q_table: dict, state: tuple, epsilon: float) -> int:
@@ -81,9 +80,7 @@ def choose_action(q_table: dict, state: tuple, epsilon: float) -> int:
 def run_episode(env: wildfire_env.WildfireEnvironment, q_table: dict, epsilon: float, episode: int, extinguish_log: csv.writer) -> tuple[float, float]:
     percent_ignited = env.reset()
     bucket = percent_to_bucket(percent_ignited)
-    water_left = WATER_CAPACITY
-    refill_countdown = 0
-    state = make_state(bucket, water_left)
+    state = make_state(bucket)
     total_reward = 0.0
     total_training_reward = 0.0
 
@@ -91,21 +88,13 @@ def run_episode(env: wildfire_env.WildfireEnvironment, q_table: dict, epsilon: f
         action = choose_action(q_table, state, epsilon)
 
         target_cell_ids = []
-        if action == ACTION_EXTINGUISH and water_left > 0:
-            target_cell_ids = env.top_dangerous_cells()
-            water_left -= 1
-            if water_left == 0:
-                refill_countdown = REFILL_STEPS + 1
+        if action == ACTION_EXTINGUISH:
+            target_cell_ids = env.front_targets() if TARGETING == "front" else env.top_dangerous_cells()
 
         percent_ignited, reward = env.step(target_cell_ids)
 
-        if refill_countdown > 0:
-            refill_countdown -= 1
-            if refill_countdown == 0:
-                water_left = WATER_CAPACITY
-
         next_bucket = percent_to_bucket(percent_ignited)
-        next_state = make_state(next_bucket, water_left)
+        next_state = make_state(next_bucket)
 
         training_reward = reward + EXTINGUISH_BONUS * len(target_cell_ids)
 
@@ -154,7 +143,7 @@ def main():
     env.close()
     tensorboard_writer.close()
 
-    print("\nlearned Q-table (% of grid on fire: Q[none], Q[extinguish]), water left:")
+    print("\nlearned Q-table (% of grid on fire: Q[none], Q[extinguish])")
     for state in sorted({state for state, _action in q_table}):
         none_value = colored(q_table.get((state, ACTION_NONE), 0.0), '.2f')
         extinguish_value = colored(q_table.get((state, ACTION_EXTINGUISH), 0.0), '.2f')

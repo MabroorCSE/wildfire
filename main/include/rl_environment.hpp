@@ -46,6 +46,24 @@ public:
         return model->averageModel->topDangerousCells();
     }
 
+    //Unburnt cells next to the fire, soonest first, as (cell id, forecast ignition time in s).
+    std::vector<std::pair<std::string, double>> frontForecast() const
+    {
+        std::vector<std::pair<std::string, double>> result;
+        for (const FrontCell& cell : model->averageModel->frontForecast())
+        {
+            result.emplace_back(cell.cellId, cell.ignitionTime);
+        }
+        return result;
+    }
+
+    //Soonest front cells the aircraft reaches before the fire (see AverageAtomic::frontTargets).
+    std::vector<std::string> frontTargets() const
+    {
+        auto [x, y] = model->aircraft->position();
+        return model->averageModel->frontTargets(x, y, model->aircraft->speed);
+    }
+
     void close()
     {
         coordinator->stop();

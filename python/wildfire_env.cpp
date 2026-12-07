@@ -14,5 +14,7 @@ PYBIND11_MODULE(wildfire_env, m)
         .def("step", &WildfireEnvironment::step, py::arg("target_cell_ids") = std::vector<std::string>{})
         .def("ignited_cells", &WildfireEnvironment::ignitedCells)
         .def("top_dangerous_cells", &WildfireEnvironment::topDangerousCells)
+        .def("front_forecast", &WildfireEnvironment::frontForecast)
+        .def("front_targets", &WildfireEnvironment::frontTargets)
         .def("close", &WildfireEnvironment::close);
 }

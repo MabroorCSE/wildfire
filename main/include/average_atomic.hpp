@@ -10,13 +10,16 @@
 #include <cadmium/core/modeling/atomic.hpp>
 #include <cadmium/celldevs/core/msg.hpp>
 #include "cell_command.hpp"
+#include "front_forecast.hpp"
 #include "state.hpp"
 
 struct AverageState
 {
     std::unordered_map<std::string, State> lastStateByCell;
     std::unordered_set<std::string> ignitedAsOfLastSample;
+    std::unordered_set<std::string> orderedCells;   // cells already sent a drop order (frontTargets() skips them)
 
+    double time;   // s, sim time of this model's last event
     double timeToNextSample;
     double percentCellsIgnited;
     double reward;
@@ -24,7 +27,7 @@ struct AverageState
 
     //Starts with a dispatch at dispatchDelay, so orders chosen at t = 0 go out right away.
     explicit AverageState(double dispatchDelay)
-        : lastStateByCell(), ignitedAsOfLastSample(), timeToNextSample(dispatchDelay),
+        : lastStateByCell(), ignitedAsOfLastSample(), orderedCells(), time(0.0), timeToNextSample(dispatchDelay),
           percentCellsIgnited(0.0), reward(0.0), dispatchNext(true) {}
 };
 
@@ -138,10 +141,27 @@ public:
         return result;
     }
 
+    //Forecast ignition time of every unburnt cell next to the fire, soonest first (front_forecast.hpp).
+    [[nodiscard]] std::vector<FrontCell> frontForecast() const
+    {
+        return forecastFront(state.lastStateByCell, state.time);
+    }
+
+    //The cellsPerDecision soonest front cells an aircraft at (fromX, fromY) flying at `speed` reaches while
+    //they are still unburnt, leaving the next dispatch. Call between steps, when the next event is a dispatch.
+    [[nodiscard]] std::vector<std::string> frontTargets(double fromX, double fromY, double speed) const
+    {
+        const double departureTime = state.time + state.timeToNextSample;
+        return soonestReachableFrontCells(frontForecast(), departureTime, fromX, fromY, speed, state.orderedCells, cellsPerDecision);
+    }
+
     void internalTransition(AverageState& s) const override
     {
+        s.time += s.timeToNextSample;
         if (s.dispatchNext)
         {
+            //Assumes the aircraft is idle and takes the order (true with 1800 s steps); a busy one drops it.
+            s.orderedCells.insert(pendingActions.begin(), pendingActions.end());
             pendingActions.clear();
             s.dispatchNext = false;
             s.timeToNextSample = samplePeriod - dispatchDelay;
@@ -157,6 +177,7 @@ public:
 
     void externalTransition(AverageState& s, double e) const override
     {
+        s.time += e;
         s.timeToNextSample -= e;
         for (const auto& msg : cellStateIn->getBag())
         {
