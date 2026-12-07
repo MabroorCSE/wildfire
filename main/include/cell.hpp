@@ -116,7 +116,8 @@ public:
 
             //Count from when the neighbour ignited, not from now, so a wake-up (a drop, another neighbour
             //igniting) does not restart the wait. Cells that start ignited have ignitionTime = 0 (state.hpp).
-            const double candidateIgnitionTime = neighborData.state->ignitionTime + timeToWait;
+            //Clamped to now: if a later wake-up gives a shorter wait, the sum can fall in the past (negative sigma).
+            const double candidateIgnitionTime = std::max(this->clock, neighborData.state->ignitionTime + timeToWait);
 
             //If the fire is going to spread from another cell faster, then keep that ignition time, recalculate the TA
             if (state.ignitionTime < candidateIgnitionTime)
