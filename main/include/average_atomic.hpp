@@ -12,23 +12,25 @@
 #include "cell_command.hpp"
 #include "front_forecast.hpp"
 #include "state.hpp"
+#include "water.hpp"
 
 struct AverageState
 {
     std::unordered_map<std::string, State> lastStateByCell;
-    std::unordered_set<std::string> ignitedAsOfLastSample;
-    std::unordered_set<std::string> orderedCells;   // cells already sent a drop order (frontTargets() skips them)
+    std::unordered_set<std::string> ignitedAtLastDecision;
 
-    double time;   // s, sim time of this model's last event
-    double timeToNextSample;
+    double time;              // s, sim time of this model's last event
+    double nextDispatchTime;  // s, when the pending orders go out; inf if no decision is waiting
     double percentCellsIgnited;
-    double reward;
-    bool dispatchNext;   // true: the next event sends the pending orders; false: it takes a sample
+    double reward;            // -(cells newly ignited between the last two decision points)
+    bool decisionNeeded;      // true from a decision point (t = 0 or aircraft ready) until its dispatch
+    bool done;                // the horizon has been reached
+    long dispatchCount;
 
-    //Starts with a dispatch at dispatchDelay, so orders chosen at t = 0 go out right away.
+    //The first decision point is t = 0: its dispatch is at dispatchDelay, so orders chosen at t = 0 go out right away.
     explicit AverageState(double dispatchDelay)
-        : lastStateByCell(), ignitedAsOfLastSample(), orderedCells(), time(0.0), timeToNextSample(dispatchDelay),
-          percentCellsIgnited(0.0), reward(0.0), dispatchNext(true) {}
+        : lastStateByCell(), ignitedAtLastDecision(), time(0.0), nextDispatchTime(dispatchDelay),
+          percentCellsIgnited(0.0), reward(0.0), decisionNeeded(true), done(false), dispatchCount(0) {}
 };
 
 inline std::ostream& operator<<(std::ostream& os, const AverageState& s)
@@ -68,33 +70,31 @@ inline size_t countNewlyIgnited(const std::unordered_set<std::string>& ignitedNo
     return count;
 }
 
-//RL-environment side of the hybrid model. Tracks the full state of every cell, and recomputes
-//its summary (percent on fire, reward) once per samplePeriod. requestActions() lets an outside
-//driver (see rl_environment.hpp) order drops on any cells.
-//Each period has two events: a sample at k * samplePeriod, then a dispatch dispatchDelay later that
-//sends the orders chosen after that sample. Without the dispatch, orders waited for the next sample,
-//so every drop landed one full samplePeriod late.
+//RL-environment side of the hybrid model. Tracks the state every cell last published, and is where decisions happen.
+//Event-driven: a decision point is t = 0 and every time the aircraft reports ready (readyIn, end of refill). At a
+//decision point it computes the reward since the last one and sets decisionNeeded; the driver (rl_environment.hpp)
+//stops there, chooses orders with requestActions(), and a dispatch dispatchDelay later sends them to the aircraft.
+//A last event at `horizon` ends the episode (done) and computes the final reward.
 class AverageAtomic : public cadmium::Atomic<AverageState>
 {
 public:
     cadmium::BigPort<cadmium::celldevs::CellStateMessage<std::string, State>> cellStateIn;
-    cadmium::Port<double> percentIgnitedOut;
-    cadmium::Port<double> rewardOut;
+    cadmium::Port<std::string> readyIn;
+    cadmium::Port<CellCommand> dropIn;   // the aircraft's actual drops, to wet this model's copy of the cell
     cadmium::Port<CellCommand> cellCommandOut;
-    double samplePeriod;
-    //Gap between a sample and its dispatch. Not physical: it only has to be longer than the 1e-6 s
-    //that WildfireEnvironment::step() adds to each simulate() call, so the dispatch falls in the next
-    //step, after the driver has chosen its orders.
+    double horizon;
+    //Gap between a decision point and its dispatch. Not physical: it lets the driver stop the simulation after
+    //the decision point and before the dispatch, to choose the orders.
     static constexpr double dispatchDelay = 1e-3;
-    int cellsPerDecision;  // how many cells topDangerousCells() picks; change freely
+    int cellsPerDecision;  // how many cells topDangerousCells() / frontTargets() pick
 
-    explicit AverageAtomic(const std::string& id, double samplePeriod = 3600.0, int cellsPerDecision = 1)
+    explicit AverageAtomic(const std::string& id, double horizon = 72000.0, int cellsPerDecision = 1)
         : cadmium::Atomic<AverageState>(id, AverageState(dispatchDelay)),
-          samplePeriod(samplePeriod), cellsPerDecision(cellsPerDecision)
+          horizon(horizon), cellsPerDecision(cellsPerDecision)
     {
         cellStateIn = addInBigPort<cadmium::celldevs::CellStateMessage<std::string, State>>("cellStateIn");
-        percentIgnitedOut = addOutPort<double>("percentIgnitedOut");
-        rewardOut = addOutPort<double>("rewardOut");
+        readyIn = addInPort<std::string>("readyIn");
+        dropIn = addInPort<CellCommand>("dropIn");
         cellCommandOut = addOutPort<CellCommand>("cellCommandOut");
     }
 
@@ -105,6 +105,10 @@ public:
 
     [[nodiscard]] double lastPercentIgnited() const { return state.percentCellsIgnited; }
     [[nodiscard]] double lastReward() const { return state.reward; }
+    [[nodiscard]] bool decisionNeeded() const { return state.decisionNeeded; }
+    [[nodiscard]] bool done() const { return state.done; }
+    [[nodiscard]] long dispatchCount() const { return state.dispatchCount; }
+    [[nodiscard]] double time() const { return state.time; }
 
     [[nodiscard]] std::vector<std::string> ignitedCellIds() const
     {
@@ -112,9 +116,8 @@ public:
         return {ignited.begin(), ignited.end()};
     }
 
-    //Ranks currently-burning cells by rateOfSpread (fastest first) using everything this model
-    //already knows about them, and returns the top cellsPerDecision ids -- the cells most worth
-    //targeting right now.
+    //Ranks currently-burning cells by rateOfSpread (fastest first) and returns the top cellsPerDecision ids.
+    //Old targeting (TARGETING = "burning"): water on a burning cell does nothing, kept for comparison.
     [[nodiscard]] std::vector<std::string> topDangerousCells() const
     {
         std::vector<std::pair<std::string, double>> burning;
@@ -148,63 +151,84 @@ public:
     }
 
     //The cellsPerDecision soonest front cells an aircraft at (fromX, fromY) flying at `speed` reaches while
-    //they are still unburnt, leaving the next dispatch. Call between steps, when the next event is a dispatch.
+    //they are still unburnt, leaving at the next dispatch. Call at a decision point.
     [[nodiscard]] std::vector<std::string> frontTargets(double fromX, double fromY, double speed) const
     {
-        const double departureTime = state.time + state.timeToNextSample;
-        return soonestReachableFrontCells(frontForecast(), departureTime, fromX, fromY, speed, state.orderedCells, cellsPerDecision);
+        return soonestReachableFrontCells(frontForecast(), state.nextDispatchTime, fromX, fromY, speed, cellsPerDecision);
     }
 
     void internalTransition(AverageState& s) const override
     {
-        s.time += s.timeToNextSample;
-        if (s.dispatchNext)
+        s.time += timeAdvance(s);
+        if (s.time >= s.nextDispatchTime)
         {
-            //Assumes the aircraft is idle and takes the order (true with 1800 s steps); a busy one drops it.
-            s.orderedCells.insert(pendingActions.begin(), pendingActions.end());
             pendingActions.clear();
-            s.dispatchNext = false;
-            s.timeToNextSample = samplePeriod - dispatchDelay;
+            s.decisionNeeded = false;
+            s.nextDispatchTime = std::numeric_limits<double>::infinity();
+            s.dispatchCount++;
             return;
         }
-        auto ignitedNow = ignitedCellSet(s.lastStateByCell);
-        s.reward = -static_cast<double>(countNewlyIgnited(ignitedNow, s.ignitedAsOfLastSample));
-        s.percentCellsIgnited = computePercentIgnited(s.lastStateByCell, ignitedNow.size());
-        s.ignitedAsOfLastSample = std::move(ignitedNow);
-        s.dispatchNext = true;
-        s.timeToNextSample = dispatchDelay;
+        //the horizon: last reward, then nothing more
+        takeSample(s);
+        s.done = true;
     }
 
     void externalTransition(AverageState& s, double e) const override
     {
         s.time += e;
-        s.timeToNextSample -= e;
         for (const auto& msg : cellStateIn->getBag())
         {
             s.lastStateByCell[msg->cellId] = *msg->state;
+        }
+        //An unburnt cell only publishes at ignition, so apply the drop here too (same rule as the cell),
+        //otherwise the front forecast would not see the water.
+        for (const CellCommand& drop : dropIn->getBag())
+        {
+            auto it = s.lastStateByCell.find(drop.targetCellId);
+            if (it != s.lastStateByCell.end())
+            {
+                it->second.moistureOneHour = wetFineFuel(it->second, drop.litresDropped);
+            }
+        }
+        if (!readyIn->empty() && !s.done)
+        {
+            takeSample(s);
+            s.decisionNeeded = true;
+            s.nextDispatchTime = s.time + dispatchDelay;
         }
     }
 
     void output(const AverageState& s) const override
     {
-        if (s.dispatchNext)
+        if (s.time + timeAdvance(s) >= s.nextDispatchTime)
         {
             for (const auto& targetCellId : pendingActions)
             {
                 cellCommandOut->addMessage(CellCommand{targetCellId});
             }
-            return;
         }
-        auto ignitedNow = ignitedCellSet(s.lastStateByCell);
-        percentIgnitedOut->addMessage(computePercentIgnited(s.lastStateByCell, ignitedNow.size()));
-        rewardOut->addMessage(-static_cast<double>(countNewlyIgnited(ignitedNow, s.ignitedAsOfLastSample)));
     }
 
+    //Next own event: the pending dispatch, else the horizon, else nothing.
     [[nodiscard]] double timeAdvance(const AverageState& s) const override
     {
-        return s.timeToNextSample;
+        if (s.done)
+        {
+            return std::numeric_limits<double>::infinity();
+        }
+        return std::max(0.0, std::min(s.nextDispatchTime, horizon) - s.time);
     }
 
 private:
     mutable std::vector<std::string> pendingActions;
+
+    //Reward = -(cells ignited since the last decision point), then that point moves to now.
+    //The t = 0 decision takes no sample, so the cells that start ignited count in the first reward (as before).
+    static void takeSample(AverageState& s)
+    {
+        auto ignitedNow = ignitedCellSet(s.lastStateByCell);
+        s.reward = -static_cast<double>(countNewlyIgnited(ignitedNow, s.ignitedAtLastDecision));
+        s.percentCellsIgnited = computePercentIgnited(s.lastStateByCell, ignitedNow.size());
+        s.ignitedAtLastDecision = std::move(ignitedNow);
+    }
 };

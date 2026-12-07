@@ -11,9 +11,8 @@ from tensorboardX import SummaryWriter
 import wildfire_env
 
 CONFIG_PATH = "config/train_medium_wind_small.json"
-SAMPLE_PERIOD = 1800.0
+HORIZON = 72000.0   # s of sim time per episode; a step lasts until the aircraft is ready again
 EPISODES = 1
-STEPS_PER_EPISODE = 40
 LEARNING_RATE = 0.3
 DISCOUNT_FACTOR = 0.9
 EPSILON_START = 1.0 
@@ -84,14 +83,17 @@ def run_episode(env: wildfire_env.WildfireEnvironment, q_table: dict, epsilon: f
     total_reward = 0.0
     total_training_reward = 0.0
 
-    for step in range(STEPS_PER_EPISODE):
+    done = False
+    step = 0
+    while not done:
+        decision_time = env.time()
         action = choose_action(q_table, state, epsilon)
 
         target_cell_ids = []
         if action == ACTION_EXTINGUISH:
             target_cell_ids = env.front_targets() if TARGETING == "front" else env.top_dangerous_cells()
 
-        percent_ignited, reward = env.step(target_cell_ids)
+        percent_ignited, reward, done = env.step(target_cell_ids)
 
         next_bucket = percent_to_bucket(percent_ignited)
         next_state = make_state(next_bucket)
@@ -102,9 +104,10 @@ def run_episode(env: wildfire_env.WildfireEnvironment, q_table: dict, epsilon: f
         current_value = q_table.get((state, action), 0.0)
         q_table[(state, action)] = current_value + LEARNING_RATE * (training_reward + DISCOUNT_FACTOR * best_next_value - current_value)
 
-        extinguish_log.writerow([episode, step, f"{percent_ignited:.4f}", ACTION_NAMES[action], ";".join(target_cell_ids), reward, training_reward])
+        extinguish_log.writerow([episode, step, f"{decision_time:.1f}", f"{percent_ignited:.4f}", ACTION_NAMES[action], ";".join(target_cell_ids), reward, training_reward])
 
         state = next_state
+        step += 1
         total_reward += reward
         total_training_reward += training_reward
 
@@ -113,7 +116,7 @@ def run_episode(env: wildfire_env.WildfireEnvironment, q_table: dict, epsilon: f
 
 def main():
     config_path = sys.argv[1] if len(sys.argv) > 1 else CONFIG_PATH
-    env = wildfire_env.WildfireEnvironment(config_path, SAMPLE_PERIOD, CELLS_PER_DECISION)
+    env = wildfire_env.WildfireEnvironment(config_path, HORIZON, CELLS_PER_DECISION)
     q_table = {}
 
     os.makedirs("logs", exist_ok=True)
@@ -122,7 +125,7 @@ def main():
 
     with open(EXTINGUISH_LOG_PATH, "w", newline="") as log_file:
         extinguish_log = csv.writer(log_file)
-        extinguish_log.writerow(["episode", "step", "percent_ignited", "action", "target_cell_ids", "reward", "training_reward"])
+        extinguish_log.writerow(["episode", "step", "decision_time", "percent_ignited", "action", "target_cell_ids", "reward", "training_reward"])
 
         for episode in range(EPISODES):
             epsilon = epsilon_for_episode(episode)

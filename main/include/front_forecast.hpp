@@ -4,7 +4,6 @@
 #include <cmath>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include "spread.hpp"
 #include "state.hpp"
@@ -27,8 +26,8 @@ inline std::string cellIdAt(int x, int y)
 //Forecasts the ignition time of every unburnt cell next to a burning one, with the same rule the cells use
 //(cell.hpp localComputation): min over burning neighbours of neighbour.ignitionTime + distance / rate, clamped to now.
 //Neighbours = the 8 cells around (Moore neighbourhood, cellSize apart), as in the configs.
-//Uses the states the cells last published: an unburnt cell publishes only at t = 0 and at ignition, so a drop
-//on it (moisture) is not seen here, and a cell can still ignite earlier from a neighbour that ignites later.
+//Uses the states the cells last published (an unburnt cell publishes only at t = 0 and at ignition), with drops
+//applied by AverageAtomic. A cell can still ignite earlier than forecast, from a neighbour that ignites later.
 //Sorted soonest first (ties by id, so runs are repeatable).
 inline std::vector<FrontCell> forecastFront(const std::unordered_map<std::string, State>& lastStateByCell, double now, int cellSize = 30)
 {
@@ -76,9 +75,8 @@ inline std::vector<FrontCell> forecastFront(const std::unordered_map<std::string
 
 //The `count` soonest front cells the aircraft reaches before the fire does: arrival = departureTime + flight time
 //from (fromX, fromY) at `speed`, and the cell must still be unburnt then (arrival < forecast ignition).
-//Cells in `skip` (already ordered: their forecast ignores the water) are left out.
 inline std::vector<std::string> soonestReachableFrontCells(const std::vector<FrontCell>& front, double departureTime,
-    double fromX, double fromY, double speed, const std::unordered_set<std::string>& skip, int count)
+    double fromX, double fromY, double speed, int count)
 {
     std::vector<std::string> targets;
     for (const FrontCell& cell : front)
@@ -88,7 +86,7 @@ inline std::vector<std::string> soonestReachableFrontCells(const std::vector<Fro
             break;
         }
         const double arrival = departureTime + std::hypot(cell.x - fromX, cell.y - fromY) / speed;
-        if (arrival < cell.ignitionTime && !skip.count(cell.cellId))
+        if (arrival < cell.ignitionTime)
         {
             targets.push_back(cell.cellId);
         }

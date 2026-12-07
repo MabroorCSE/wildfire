@@ -17,10 +17,8 @@ public:
     Logger(const std::string& filepath,  std::chrono::system_clock::time_point start_time)
         : cadmium::Logger(), startTime(start_time)
         , filepath(filepath)
-        , avgFilepath(filepath.substr(0, filepath.find_last_of('.')) + "_avg.csv")
         , aircraftFilepath(filepath.substr(0, filepath.find_last_of('.')) + "_aircraft.csv")
         , file()
-        , avgFile() 
         , aircraftFile() {}
 
     void start() override
@@ -29,8 +27,6 @@ public:
         //set column titles
         file << "time,x,y,ignited,willignite,simtime,ignitionTime,sigma,spreadDir,rateOfSpread" << std::endl;
 
-        avgFile.open(avgFilepath);
-        avgFile << "time,percentCellsIgnited,reward" << std::endl;
         aircraftFile.open(aircraftFilepath);
         aircraftFile << "time,x,y,targetX,targetY,waterLeft,phase,sigma" << std::endl;
     }
@@ -38,7 +34,6 @@ public:
     void stop() override
     {
         file.close();
-        avgFile.close();
         aircraftFile.close();
     }
     //override the normal logging outputs
@@ -47,8 +42,7 @@ public:
     {
         if (modelName == WildfireHybridCoupled::averageModelId)
         {
-            avgFile << time << "," << state << std::endl;
-            return;
+            return;   // RL-side state: no file. % burned over time comes from the fire log (scripts/burned_curve.py).
         }
         
         if (modelName == WildfireHybridCoupled::aircraftId)
@@ -105,10 +99,8 @@ public:
 
 private:
     std::string filepath;
-    std::string avgFilepath;
     std::string aircraftFilepath;
     std::ofstream file;
-    std::ofstream avgFile;
     std::ofstream aircraftFile;
     std::chrono::system_clock::time_point startTime;
 };

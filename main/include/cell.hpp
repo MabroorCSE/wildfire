@@ -10,6 +10,7 @@
 #include <behave/fuelModels.h>
 #include "cell_command.hpp"
 #include "spread.hpp"
+#include "water.hpp"
 #include "state.hpp"
 
 class Cell : public cadmium::celldevs::AsymmCell<State, double>
@@ -30,7 +31,7 @@ public:
 
         //   Drop rule: water raises 1-hour dead fuel moisture, no instant extinguish.
         //   FFMC rain-wetting (Van Wagner & Pickett 1985), scaled from 0.25 kg/m² to this fuel's 1-h load.
-        //   See wetFineFuel() below.
+        //   See wetFineFuel() in water.hpp.
         for (const CellCommand& cmd : commandIn->getBag())
         {
             if (cmd.targetCellId == this->id)
@@ -51,29 +52,6 @@ public:
             this->sigma = this->outputQueue->nextTime() - this->clock;
         }
         state = nextState;
-    }
-
-    //Returns the cell's new 1-hour moisture (%) after `litres` of water land on it.
-    double wetFineFuel(const State& s, double litres) const
-    {
-        const double cellArea       = 900.0;   // m², 30 m cell
-        const double interceptionMm = 0.5;     // mm, the canopy catches the first 0.5 mm
-        const double ffmcFuelLoad   = 0.25;    // kg/m², fine-fuel load FFMC was calibrated on
-        const double maxMoisture    = 250.0;   // %, FFMC upper limit
-
-        FuelModels fuelModels;
-        double fuelLoad = fuelModels.getFuelLoadOneHour(s.fuelModelNumber, LoadingUnits::KilogramsPerSquareMeter);
-        if (fuelLoad <= 0.0) return s.moistureOneHour;     // non-burnable fuel (no 1-h load): nothing to wet
-
-        double depth = litres / cellArea;                  // mm  (d = V/A; 1 L on 1 m² = 1 mm)
-        double rf    = depth - interceptionMm;             // rain that gets past the canopy
-        if (rf <= 0.0) return s.moistureOneHour;           // too little water to reach the fuel
-
-        double m0 = s.moistureOneHour;
-        double dm = 42.5 * rf * std::exp(-100.0 / (251.0 - m0))
-                    * (1.0 - std::exp(-6.93 / rf));        // FFMC rain-wetting rise (published constants)
-        dm *= ffmcFuelLoad / fuelLoad;                     // scale to this fuel's 1-h load
-        return std::min(maxMoisture, m0 + dm);             // the m0 > 150 term is left out; we start at 5 %
     }
 
     [[nodiscard]] State localComputation(State state, const std::unordered_map<

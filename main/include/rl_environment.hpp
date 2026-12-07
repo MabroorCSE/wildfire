@@ -2,38 +2,53 @@
 
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <cadmium/core/simulation/root_coordinator.hpp>
 #include "hybrid_coupled.hpp"
 
 //Step-by-step driver for the hybrid model, used by the pybind11 bindings (python/wildfire_env.cpp).
-//RootCoordinator::simulate(timeInterval) advances relative to the current time, so calling it
-//once per samplePeriod steps the simulation one decision at a time instead of running it whole.
+//Event-driven: one step runs the simulation one event at a time until the next decision point (the aircraft
+//reports ready) or the horizon. So a step lasts one aircraft round trip, not a fixed time.
 class WildfireEnvironment
 {
 public:
-    explicit WildfireEnvironment(std::string configFilePath, double samplePeriod = 3600.0, int cellsPerDecision = 1)
-        : configFilePath(std::move(configFilePath)), samplePeriod(samplePeriod), cellsPerDecision(cellsPerDecision)
+    explicit WildfireEnvironment(std::string configFilePath, double horizon = 72000.0, int cellsPerDecision = 1)
+        : configFilePath(std::move(configFilePath)), horizon(horizon), cellsPerDecision(cellsPerDecision)
     {
         reset();
     }
 
     double reset()
     {
-        model = std::make_shared<WildfireHybridCoupled>("wildfireEnv", configFilePath, samplePeriod, cellsPerDecision);
+        model = std::make_shared<WildfireHybridCoupled>("wildfireEnv", configFilePath, horizon, cellsPerDecision);
         coordinator = std::make_unique<cadmium::RootCoordinator>(model);
         coordinator->start();
+        //Run the t = 0 events (every cell publishes its start state) but stop before the first dispatch,
+        //so the first decision sees the fire.
+        coordinator->simulate(AverageAtomic::dispatchDelay / 2);
         return model->averageModel->lastPercentIgnited();
     }
 
-    //targetCellIds: cells to extinguish this step (0 to N), empty means do nothing.
-    std::pair<double, double> step(std::vector<std::string> targetCellIds)
+    //targetCellIds: cells to drop on (0 to N), empty means no order. Runs until the next decision point
+    //(the dispatch has gone out and the aircraft is ready again) or the horizon.
+    //Returns (% burned, reward since the last decision point, done).
+    std::tuple<double, double, bool> step(std::vector<std::string> targetCellIds)
     {
-        model->averageModel->requestActions(targetCellIds);
-        //simulate() uses timeNext < timeFinal (strict), so without the epsilon the tick landing
-        //exactly at samplePeriod would never fire and output() would never run.
-        coordinator->simulate(samplePeriod + 1e-6);
-        return {model->averageModel->lastPercentIgnited(), model->averageModel->lastReward()};
+        const auto& average = *model->averageModel;
+        average.requestActions(targetCellIds);
+        const long dispatchesBefore = average.dispatchCount();
+        while (!average.done() && !(average.dispatchCount() > dispatchesBefore && average.decisionNeeded()))
+        {
+            coordinator->simulate(1L);   // one event time
+        }
+        return {average.lastPercentIgnited(), average.lastReward(), average.done()};
+    }
+
+    //Sim time (s) of the last decision point.
+    double time() const
+    {
+        return model->averageModel->time();
     }
 
     std::vector<std::string> ignitedCells() const
@@ -71,7 +86,7 @@ public:
 
 private:
     std::string configFilePath;
-    double samplePeriod;
+    double horizon;
     int cellsPerDecision;
     std::shared_ptr<WildfireHybridCoupled> model;
     std::unique_ptr<cadmium::RootCoordinator> coordinator;
