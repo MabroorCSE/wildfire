@@ -9,6 +9,7 @@
 #include <behave/surface.h>
 #include <behave/fuelModels.h>
 #include "cell_command.hpp"
+#include "fire_progress.hpp"
 #include "spread.hpp"
 #include "water.hpp"
 #include "state.hpp"
@@ -84,18 +85,20 @@ public:
             }
             //spread rate, distance and direction from this burning neighbour (fire physics in spread.hpp)
             const Spread spread = spreadBetween(*neighborData.state, state);
+
+            //Bank how far this neighbour's fire has come at the old rate, then switch to the current rate
+            //(fire_progress.hpp). Done even when the rate is now 0, so the distance so far is kept.
+            //The trip starts at the neighbour's ignition; cells that start ignited have ignitionTime = 0 (state.hpp).
+            const FireProgress& progress = updateProgress(state, neighborId, neighborData.state->ignitionTime,
+                spread.rate, this->clock);
             if (spread.rate == 0.0)
             {
                 continue;
             }
 
-            //Calculate how long it will take to spread to this cell
-            const double timeToWait = spread.distance / spread.rate;
-
-            //Count from when the neighbour ignited, not from now, so a wake-up (a drop, another neighbour
-            //igniting) does not restart the wait. Cells that start ignited have ignitionTime = 0 (state.hpp).
-            //Clamped to now: if a later wake-up gives a shorter wait, the sum can fall in the past (negative sigma).
-            const double candidateIgnitionTime = std::max(this->clock, neighborData.state->ignitionTime + timeToWait);
+            //Only the distance still left is travelled at the current rate, so a drop slows the rest of the
+            //trip, not the part already covered. Clamped to now as a safety net.
+            const double candidateIgnitionTime = std::max(this->clock, arrivalTime(progress, spread.distance, spread.rate));
 
             //If the fire is going to spread from another cell faster, then keep that ignition time, recalculate the TA
             if (state.ignitionTime < candidateIgnitionTime)

@@ -5,9 +5,19 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <behave/surface.h>
 #include <behave/fuelModels.h>
 #include <nlohmann/json.hpp>
+
+//How far the fire from one burning neighbour has travelled toward this cell.
+//covered is banked at the old rate each time the rate changes, so only the remaining distance uses the new rate.
+struct FireProgress
+{
+    double covered = 0.0;     //metres already travelled
+    double rate = 0.0;        //metres per second since lastUpdate
+    double lastUpdate = 0.0;  //simulation time (s) when covered and rate were last set
+};
 
 struct State
 {
@@ -28,6 +38,8 @@ struct State
     double moistureHundredHour;
     double moistureLiveHerbaceous;
     double moistureLiveWoody;
+    //one entry per burning neighbour (key = neighbour cell id, e.g. "500000_5000600"), at most 8
+    std::unordered_map<std::string, FireProgress> progress;
 
     //set the initial conditions for state variables
     State()

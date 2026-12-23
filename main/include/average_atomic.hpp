@@ -187,7 +187,9 @@ public:
             auto it = s.lastStateByCell.find(drop.targetCellId);
             if (it != s.lastStateByCell.end())
             {
+                updateProgressFromBurningNeighbours(s.lastStateByCell, it->second, s.time);   // bank at the old rate
                 it->second.moistureOneHour = wetFineFuel(it->second, drop.litresDropped);
+                updateProgressFromBurningNeighbours(s.lastStateByCell, it->second, s.time);   // switch to the new rate
             }
         }
         if (!readyIn->empty() && !s.done)
