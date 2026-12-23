@@ -30,6 +30,8 @@ struct State
     double ignitionTime;
     bool willIgnite;
     bool ignited;
+    double burnoutTime;   //simulation time (s) at which a burning cell runs out of fuel (burnout.hpp); inf until it ignites
+    bool burnedOut;       //burnt out: still counts as burned (ignited stays true) but no longer spreads
     double sigma;
     int spreadDir;
     double rateOfSpread;
@@ -53,6 +55,8 @@ struct State
         , ignitionTime(INFINITY)    //time that the cell is going to ignite
         , willIgnite(false)         //whether the fire will ignite                 
         , ignited(false)            //whether the cell has ignited yet
+        , burnoutTime(INFINITY)     //time that a burning cell burns out
+        , burnedOut(false)          //whether the cell has burnt out
         , sigma(0.0)                //time advance
         , spreadDir(0)              //direction that the fire is coming from
         , rateOfSpread(0.0)       //rate of spread of fire from that direction
@@ -69,7 +73,7 @@ struct State
 inline bool operator!=(const State& x, const State& y)
 {
     return x.ignited != y.ignited || x.willIgnite != y.willIgnite || x.ignitionTime != y.ignitionTime || x.sigma != y.sigma
-        || x.moistureOneHour != y.moistureOneHour;
+        || x.moistureOneHour != y.moistureOneHour || x.burnoutTime != y.burnoutTime || x.burnedOut != y.burnedOut;
 }
 
 //Set the information for the logging stream

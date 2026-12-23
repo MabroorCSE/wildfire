@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "burnout.hpp"
 #include "drying.hpp"
 #include "fire_progress.hpp"
 #include "spread.hpp"
@@ -28,7 +29,7 @@ inline std::string cellIdAt(int x, int y)
     return std::to_string(x) + "_" + std::to_string(y);
 }
 
-//The burning cells around `target` (Moore neighbourhood, cellSize apart), as (cell id, state).
+//The ignited cells around `target`, burnt-out ones included: a replay can start before they burnt out (Moore neighbourhood, cellSize apart), as (cell id, state).
 inline std::vector<std::pair<std::string, const State*>> burningNeighbours(
     const std::unordered_map<std::string, State>& lastStateByCell, const State& target, int cellSize = 30)
 {
@@ -72,11 +73,21 @@ inline WakeUp wakeUpCopy(State& cell, const std::vector<std::pair<std::string, c
             result.nextWakeUp = std::min(result.nextWakeUp, neighbour->ignitionTime);
             continue;
         }
+        if (!isBurning(*neighbour, t))
+        {
+            continue;   // burnt out by then
+        }
         const Spread spread = spreadBetween(*neighbour, cell);
         const FireProgress& progress = updateProgress(cell, neighbourId, neighbour->ignitionTime, spread.rate, t);
         if (spread.rate > 0.0)
         {
-            result.arrival = std::min(result.arrival, arrivalTime(progress, spread.distance, spread.rate));
+            const double arrival = arrivalTime(progress, spread.distance, spread.rate);
+            //Else it burns out before its fire gets here. One re-check interval of margin, because for wet cells the
+            //forecast runs slightly late: a near miss stays on the list instead of being called safe.
+            if (arrival <= neighbour->burnoutTime + dryingRecheckInterval)
+            {
+                result.arrival = std::min(result.arrival, arrival);
+            }
         }
         if (drying)
         {
@@ -115,7 +126,7 @@ inline void applyDropToCopy(State& cell, const std::vector<std::pair<std::string
 }
 
 //Forecasts the ignition time of every unburnt cell next to a burning one, with the same rules the cells use
-//(cell.hpp): remaining distance, and drying of wet cells. So a soaked cell is listed too, with the time at which it
+//(cell.hpp): remaining distance, drying of wet cells, and burnout of the burning ones. So a soaked cell is listed too, with the time at which it
 //will have dried enough to burn. A cell can still ignite earlier than forecast, from a neighbour that ignites later.
 //Sorted soonest first (ties by id, so runs are repeatable).
 inline std::vector<FrontCell> forecastFront(const std::unordered_map<std::string, State>& lastStateByCell, double now,
@@ -129,7 +140,8 @@ inline std::vector<FrontCell> forecastFront(const std::unordered_map<std::string
             continue;
         }
         const auto burning = burningNeighbours(lastStateByCell, cell);
-        if (burning.empty())
+        //skip cells that no fire threatens any more
+        if (std::none_of(burning.begin(), burning.end(), [now](const auto& b) { return isBurning(*b.second, now); }))
         {
             continue;
         }

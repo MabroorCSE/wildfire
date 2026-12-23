@@ -8,6 +8,7 @@
 #include <cadmium/celldevs/asymm/config.hpp>
 #include <behave/surface.h>
 #include <behave/fuelModels.h>
+#include "burnout.hpp"
 #include "cell_command.hpp"
 #include "drying.hpp"
 #include "fire_progress.hpp"
@@ -65,17 +66,15 @@ public:
     [[nodiscard]] State localComputation(State state, const std::unordered_map<
         std::string, cadmium::celldevs::NeighborData<State, double>>& neighborhood) const override
     {
-        //If the cell has already ignited, it has already told its neightbours and it can passivate
+        //If the cell has already ignited, all that is left is to burn out
         if (state.ignited)
         {
-            state.sigma = std::numeric_limits<double>::infinity();
-            return state;
+            return burn(state, neighborhood);
         }
         //When it reaches the ignition time it needs to change to ignited and tell its neighbours immediately
         if (state.ignitionTime <= this->clock){
             state.ignited = true;
-            state.sigma = 0.0;
-            return state;
+            return burn(state, neighborhood);
         }
         //Recompute from scratch against the current neighborhood every time, rather than carrying the
         //previous ignitionTime forward, so a change (e.g. a drop that wets this cell) is taken into account.
@@ -87,7 +86,7 @@ public:
         //if it's not yet ignited it should check whether whatever woke the cell will cause it to ignite, or ignite faster than previously calculated
         for (const auto& [neighborId, neighborData]: neighborhood)
         {
-            if (!neighborData.state->ignited)   //check if the neighbour is ignited, if not go to the next neighbour
+            if (!isBurning(*neighborData.state, this->clock))   //not ignited yet, or burnt out: go to the next neighbour
             {
                 continue;
             }
@@ -108,6 +107,13 @@ public:
             //Only the distance still left is travelled at the current rate, so a drop slows the rest of the
             //trip, not the part already covered. Clamped to now as a safety net.
             const double candidateIgnitionTime = std::max(this->clock, arrivalTime(progress, spread.distance, spread.rate));
+
+            //At this rate the neighbour burns out before its fire gets here. (If this cell is drying, a later
+            //re-check may still find a rate that is fast enough.)
+            if (candidateIgnitionTime > neighborData.state->burnoutTime)
+            {
+                continue;
+            }
 
             //If the fire is going to spread from another cell faster, then keep that ignition time, recalculate the TA
             if (state.ignitionTime < candidateIgnitionTime)
@@ -139,6 +145,33 @@ public:
         }
         return state;
     }
+
+    //Next step of an ignited cell: set its burnout time and tell the neighbours, wait for it, then tell them it burnt out.
+    //Cells that start ignited get their burnout time at the first wake-up (t = 0).
+    [[nodiscard]] State burn(State state, const std::unordered_map<
+        std::string, cadmium::celldevs::NeighborData<State, double>>& neighborhood) const
+    {
+        if (state.burnedOut)
+        {
+            state.sigma = std::numeric_limits<double>::infinity();
+        }
+        else if (state.burnoutTime == std::numeric_limits<double>::infinity())
+        {
+            state.burnoutTime = state.ignitionTime + burnDuration(state, neighborhood);
+            state.sigma = 0.0;
+        }
+        else if (this->clock >= state.burnoutTime)
+        {
+            state.burnedOut = true;
+            state.sigma = 0.0;
+        }
+        else
+        {
+            state.sigma = state.burnoutTime - this->clock;
+        }
+        return state;
+    }
+
     //return sigma as output delay
     [[nodiscard]] double outputDelay(const State& state) const override
     {

@@ -123,7 +123,7 @@ public:
         std::vector<std::pair<std::string, double>> burning;
         for (const auto& [cellId, cellState] : state.lastStateByCell)
         {
-            if (cellState.ignited)
+            if (cellState.ignited && !cellState.burnedOut)
             {
                 burning.emplace_back(cellId, cellState.rateOfSpread);
             }
