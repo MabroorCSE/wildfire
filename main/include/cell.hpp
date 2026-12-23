@@ -9,6 +9,7 @@
 #include <behave/surface.h>
 #include <behave/fuelModels.h>
 #include "cell_command.hpp"
+#include "drying.hpp"
 #include "fire_progress.hpp"
 #include "spread.hpp"
 #include "water.hpp"
@@ -18,6 +19,7 @@ class Cell : public cadmium::celldevs::AsymmCell<State, double>
 {
 public:
     cadmium::Port<CellCommand> commandIn;
+    Weather weather;   // drives drying; defaults in drying.hpp
 
     Cell(const std::string& id, const std::shared_ptr<const cadmium::celldevs::AsymmCellConfig<State, double>>& config)
         : cadmium::celldevs::AsymmCell<State, double>(id, config)
@@ -30,6 +32,11 @@ public:
         this->clock += e;
         this->sigma -= e;
 
+        //   Work on a copy, so that the comparison below sees moisture changes too.
+        //   Dry first, then wet: a drop lands on the current moisture, not on the one left by the last drop.
+        State nextState = state;
+        dryToNow(nextState, this->clock, weather);
+
         //   Drop rule: water raises 1-hour dead fuel moisture, no instant extinguish.
         //   FFMC rain-wetting (Van Wagner & Pickett 1985), scaled from 0.25 kg/m² to this fuel's 1-h load.
         //   See wetFineFuel() in water.hpp.
@@ -37,7 +44,7 @@ public:
         {
             if (cmd.targetCellId == this->id)
             {
-                state.moistureOneHour = wetFineFuel(state, cmd.litresDropped);
+                nextState.moistureOneHour = wetFineFuel(nextState, cmd.litresDropped);
             }
         }
 
@@ -46,7 +53,7 @@ public:
             this->neighborhood.at(msg->cellId).state = msg->state;
         }
 
-        State nextState = localComputation(state, this->neighborhood);
+        nextState = localComputation(nextState, this->neighborhood);
         if (nextState != state)
         {
             this->outputQueue->addToQueue(nextState, this->clock + outputDelay(nextState));
@@ -75,6 +82,7 @@ public:
         //The time still counts from each neighbour's own ignition (below), so a recompute does not restart it.
         state.ignitionTime = std::numeric_limits<double>::infinity();
         state.willIgnite = false;
+        bool hasBurningNeighbour = false;
 
         //if it's not yet ignited it should check whether whatever woke the cell will cause it to ignite, or ignite faster than previously calculated
         for (const auto& [neighborId, neighborData]: neighborhood)
@@ -83,6 +91,7 @@ public:
             {
                 continue;
             }
+            hasBurningNeighbour = true;
             //spread rate, distance and direction from this burning neighbour (fire physics in spread.hpp)
             const Spread spread = spreadBetween(*neighborData.state, state);
 
@@ -121,6 +130,12 @@ public:
         if (!state.willIgnite)
         {
             state.sigma = std::numeric_limits<double>::infinity();
+        }
+        //A wet cell next to the fire wakes up again soon, because its spread rate rises as it dries (even from 0).
+        //The wake-up is the cell's own output message, which it also receives as a member of its neighbourhood.
+        if (hasBurningNeighbour && isStillDrying(state, weather))
+        {
+            state.sigma = std::min(state.sigma, dryingRecheckInterval);
         }
         return state;
     }

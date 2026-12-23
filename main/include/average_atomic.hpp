@@ -12,7 +12,6 @@
 #include "cell_command.hpp"
 #include "front_forecast.hpp"
 #include "state.hpp"
-#include "water.hpp"
 
 struct AverageState
 {
@@ -83,6 +82,7 @@ public:
     cadmium::Port<CellCommand> dropIn;   // the aircraft's actual drops, to wet this model's copy of the cell
     cadmium::Port<CellCommand> cellCommandOut;
     double horizon;
+    Weather weather;   // must match the cells' weather (cell.hpp); both use the defaults in drying.hpp
     //Gap between a decision point and its dispatch. Not physical: it lets the driver stop the simulation after
     //the decision point and before the dispatch, to choose the orders.
     static constexpr double dispatchDelay = 1e-3;
@@ -147,7 +147,7 @@ public:
     //Forecast ignition time of every unburnt cell next to the fire, soonest first (front_forecast.hpp).
     [[nodiscard]] std::vector<FrontCell> frontForecast() const
     {
-        return forecastFront(state.lastStateByCell, state.time);
+        return forecastFront(state.lastStateByCell, state.time, weather);
     }
 
     //The cellsPerDecision soonest front cells an aircraft at (fromX, fromY) flying at `speed` reaches while
@@ -187,9 +187,7 @@ public:
             auto it = s.lastStateByCell.find(drop.targetCellId);
             if (it != s.lastStateByCell.end())
             {
-                updateProgressFromBurningNeighbours(s.lastStateByCell, it->second, s.time);   // bank at the old rate
-                it->second.moistureOneHour = wetFineFuel(it->second, drop.litresDropped);
-                updateProgressFromBurningNeighbours(s.lastStateByCell, it->second, s.time);   // switch to the new rate
+                applyDropToCopy(it->second, burningNeighbours(s.lastStateByCell, it->second), drop.litresDropped, s.time, weather);
             }
         }
         if (!readyIn->empty() && !s.done)

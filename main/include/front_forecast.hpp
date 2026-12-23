@@ -2,12 +2,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+#include "drying.hpp"
 #include "fire_progress.hpp"
 #include "spread.hpp"
 #include "state.hpp"
+#include "water.hpp"
 
 //An unburnt cell next to the fire and when the fire is forecast to reach it.
 struct FrontCell
@@ -24,75 +28,116 @@ inline std::string cellIdAt(int x, int y)
     return std::to_string(x) + "_" + std::to_string(y);
 }
 
-//Call on the RL side's copy of a cell just before and just after a drop changes its moisture: the first call banks
-//each burning neighbour's progress at the old rate, the second switches to the new rate (as the cell does on wake-up).
-inline void updateProgressFromBurningNeighbours(const std::unordered_map<std::string, State>& lastStateByCell,
-    State& target, double now, int cellSize = 30)
+//The burning cells around `target` (Moore neighbourhood, cellSize apart), as (cell id, state).
+inline std::vector<std::pair<std::string, const State*>> burningNeighbours(
+    const std::unordered_map<std::string, State>& lastStateByCell, const State& target, int cellSize = 30)
 {
+    std::vector<std::pair<std::string, const State*>> burning;
     for (int dx = -1; dx <= 1; dx++)
     {
         for (int dy = -1; dy <= 1; dy++)
         {
-            const std::string neighbourId = cellIdAt(target.x + dx * cellSize, target.y + dy * cellSize);
-            auto it = lastStateByCell.find(neighbourId);
-            if (it == lastStateByCell.end() || !it->second.ignited)
+            auto it = lastStateByCell.find(cellIdAt(target.x + dx * cellSize, target.y + dy * cellSize));
+            if ((dx != 0 || dy != 0) && it != lastStateByCell.end() && it->second.ignited)
             {
-                continue;   // off the map, itself (unburnt), or not burning
+                burning.emplace_back(it->first, &it->second);
             }
-            updateProgress(target, neighbourId, it->second.ignitionTime, spreadBetween(it->second, target).rate, now);
         }
     }
+    return burning;
 }
 
-//Forecasts the ignition time of every unburnt cell next to a burning one, with the same rule the cells use
-//(cell.hpp localComputation): min over burning neighbours of the remaining-distance arrival time, clamped to now.
-//Neighbours = the 8 cells around (Moore neighbourhood, cellSize apart), as in the configs.
-//Uses the states the cells last published (an unburnt cell publishes only at t = 0 and at ignition), with drops
-//applied by AverageAtomic. A cell can still ignite earlier than forecast, from a neighbour that ignites later.
-//Sorted soonest first (ties by id, so runs are repeatable).
-inline std::vector<FrontCell> forecastFront(const std::unordered_map<std::string, State>& lastStateByCell, double now, int cellSize = 30)
+//Result of one wake-up of a copied cell (s, absolute sim time; infinity = never).
+struct WakeUp
 {
-    std::unordered_map<std::string, FrontCell> soonestByCell;
-    for (const auto& [burningId, burning] : lastStateByCell)
+    double arrival;    // when the fire arrives if the rates stay as they are now
+    double nextWakeUp; // when the rates change next: a drying re-check, or a neighbour igniting
+};
+
+//Does to a copied cell what the real one does when it wakes up at time t (cell.hpp): dry, then update the
+//progress of the fire from each burning neighbour.
+inline WakeUp wakeUpCopy(State& cell, const std::vector<std::pair<std::string, const State*>>& burning, double t,
+    const Weather& weather)
+{
+    const double never = std::numeric_limits<double>::infinity();
+    WakeUp result{never, never};
+    dryToNow(cell, t, weather);
+    const bool drying = isStillDrying(cell, weather);
+    for (const auto& [neighbourId, neighbour] : burning)
     {
-        if (!burning.ignited)
+        //While the cell dries its rate depends on the time, so a neighbour counts only from its ignition on.
+        //Once dry the rate is constant, and all neighbours can be handled in one go.
+        if (drying && neighbour->ignitionTime > t)
+        {
+            result.nextWakeUp = std::min(result.nextWakeUp, neighbour->ignitionTime);
+            continue;
+        }
+        const Spread spread = spreadBetween(*neighbour, cell);
+        const FireProgress& progress = updateProgress(cell, neighbourId, neighbour->ignitionTime, spread.rate, t);
+        if (spread.rate > 0.0)
+        {
+            result.arrival = std::min(result.arrival, arrivalTime(progress, spread.distance, spread.rate));
+        }
+        if (drying)
+        {
+            result.nextWakeUp = std::min(result.nextWakeUp, t + dryingRecheckInterval);
+        }
+    }
+    return result;
+}
+
+//Predicts when an unburnt cell ignites, by replaying its wake-ups from its last update on. `cell` is a copy.
+inline double forecastIgnition(State cell, const std::vector<std::pair<std::string, const State*>>& burning, const Weather& weather)
+{
+    double t = cell.lastMoistureUpdate;
+    WakeUp next = wakeUpCopy(cell, burning, t, weather);
+    while (next.arrival > next.nextWakeUp)
+    {
+        t = next.nextWakeUp;
+        next = wakeUpCopy(cell, burning, t, weather);
+    }
+    return next.arrival;
+}
+
+//Applies a drop to the RL side's copy of a cell, as the real cell does: catch up to now, then wet, then switch to
+//the new spread rates. (An unburnt cell publishes late or not at all, so its copy can lag behind.)
+inline void applyDropToCopy(State& cell, const std::vector<std::pair<std::string, const State*>>& burning, double litres,
+    double now, const Weather& weather)
+{
+    double t = cell.lastMoistureUpdate;
+    while (t < now)
+    {
+        t = std::min(wakeUpCopy(cell, burning, t, weather).nextWakeUp, now);
+    }
+    wakeUpCopy(cell, burning, now, weather);
+    cell.moistureOneHour = wetFineFuel(cell, litres);
+    wakeUpCopy(cell, burning, now, weather);
+}
+
+//Forecasts the ignition time of every unburnt cell next to a burning one, with the same rules the cells use
+//(cell.hpp): remaining distance, and drying of wet cells. So a soaked cell is listed too, with the time at which it
+//will have dried enough to burn. A cell can still ignite earlier than forecast, from a neighbour that ignites later.
+//Sorted soonest first (ties by id, so runs are repeatable).
+inline std::vector<FrontCell> forecastFront(const std::unordered_map<std::string, State>& lastStateByCell, double now,
+    const Weather& weather)
+{
+    std::vector<FrontCell> front;
+    for (const auto& [cellId, cell] : lastStateByCell)
+    {
+        if (cell.ignited)
         {
             continue;
         }
-        for (int dx = -1; dx <= 1; dx++)
+        const auto burning = burningNeighbours(lastStateByCell, cell);
+        if (burning.empty())
         {
-            for (int dy = -1; dy <= 1; dy++)
-            {
-                auto it = lastStateByCell.find(cellIdAt(burning.x + dx * cellSize, burning.y + dy * cellSize));
-                if (it == lastStateByCell.end() || it->second.ignited)
-                {
-                    continue;   // off the map, itself, or already burning
-                }
-                const Spread spread = spreadBetween(burning, it->second);
-                if (spread.rate == 0.0)
-                {
-                    continue;
-                }
-                //Same rule as the cell: only the distance left uses the current rate. The copy's progress is
-                //updated at every drop (updateProgressFromBurningNeighbours), so its rate is the current one.
-                const auto found = it->second.progress.find(burningId);
-                const FireProgress progress = found != it->second.progress.end()
-                    ? found->second
-                    : FireProgress{0.0, spread.rate, burning.ignitionTime};
-                const double ignitionTime = std::max(now, arrivalTime(progress, spread.distance, spread.rate));
-                auto [entry, isNew] = soonestByCell.try_emplace(it->first, FrontCell{it->first, double(it->second.x), double(it->second.y), ignitionTime});
-                if (!isNew && ignitionTime < entry->second.ignitionTime)
-                {
-                    entry->second.ignitionTime = ignitionTime;
-                }
-            }
+            continue;
         }
-    }
-    std::vector<FrontCell> front;
-    front.reserve(soonestByCell.size());
-    for (auto& [cellId, cell] : soonestByCell)
-    {
-        front.push_back(std::move(cell));
+        const double ignitionTime = forecastIgnition(cell, burning, weather);
+        if (ignitionTime < std::numeric_limits<double>::infinity())
+        {
+            front.push_back(FrontCell{cellId, double(cell.x), double(cell.y), std::max(now, ignitionTime)});
+        }
     }
     std::sort(front.begin(), front.end(), [](const FrontCell& a, const FrontCell& b) {
         return a.ignitionTime != b.ignitionTime ? a.ignitionTime < b.ignitionTime : a.cellId < b.cellId;

@@ -38,6 +38,7 @@ struct State
     double moistureHundredHour;
     double moistureLiveHerbaceous;
     double moistureLiveWoody;
+    double lastMoistureUpdate;   //simulation time (s) at which moistureOneHour was last brought up to date (drying.hpp)
     //one entry per burning neighbour (key = neighbour cell id, e.g. "500000_5000600"), at most 8
     std::unordered_map<std::string, FireProgress> progress;
 
@@ -59,13 +60,16 @@ struct State
         , moistureTenHour(6.0)          //dead fuel 6-25 mm thick (small branches), % moisture
         , moistureHundredHour(7.0)      //dead fuel 25-75 mm thick (larger branches), % moisture
         , moistureLiveHerbaceous(30.0)  //living grasses and plants, % moisture
-        , moistureLiveWoody(30.0) {}      //living shrubs and leaves, % moisture
+        , moistureLiveWoody(30.0)       //living shrubs and leaves, % moisture
+        , lastMoistureUpdate(0.0) {}
 };
 
-//Check whether the cell has changed
+//Check whether the cell has changed. Moisture is included so that a soaked cell (spread rate 0, nothing else changes
+//while it dries) still counts as changed and its next re-check gets scheduled (cell.hpp).
 inline bool operator!=(const State& x, const State& y)
 {
-    return x.ignited != y.ignited || x.willIgnite != y.willIgnite || x.ignitionTime != y.ignitionTime || x.sigma != y.sigma;
+    return x.ignited != y.ignited || x.willIgnite != y.willIgnite || x.ignitionTime != y.ignitionTime || x.sigma != y.sigma
+        || x.moistureOneHour != y.moistureOneHour;
 }
 
 //Set the information for the logging stream
