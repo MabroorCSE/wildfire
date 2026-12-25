@@ -15,20 +15,26 @@ class WildfireEnvironment
 {
 public:
     explicit WildfireEnvironment(std::string configFilePath, double horizon = 72000.0, int cellsPerDecision = 1,
-        std::optional<std::pair<double, double>> base = std::nullopt, const Weather& weather = Weather())
-        : configFilePath(std::move(configFilePath)), horizon(horizon), cellsPerDecision(cellsPerDecision), base(base), weather(weather)
+        std::optional<std::pair<double, double>> base = std::nullopt, const Weather& weather = Weather(),
+        double firstOrderDelay = 0.0)
+        : configFilePath(std::move(configFilePath)), horizon(horizon), cellsPerDecision(cellsPerDecision), base(base), weather(weather), firstOrderDelay(firstOrderDelay)
     {
         reset();
     }
 
     double reset()
     {
-        model = std::make_shared<WildfireHybridCoupled>("wildfireEnv", configFilePath, horizon, cellsPerDecision, base, weather);
+        model = std::make_shared<WildfireHybridCoupled>("wildfireEnv", configFilePath, horizon, cellsPerDecision, base, weather, firstOrderDelay);
         coordinator = std::make_unique<cadmium::RootCoordinator>(model);
         coordinator->start();
         //Run the t = 0 events (every cell publishes its start state) but stop before the first dispatch,
         //so the first decision sees the fire.
         coordinator->simulate(AverageAtomic::dispatchDelay / 2);
+        //With a first order delay, let the fire burn until the aircraft is available.
+        while (!model->averageModel->decisionNeeded() && !model->averageModel->done())
+        {
+            coordinator->simulate(1L);   // one event time
+        }
         return model->averageModel->lastPercentIgnited();
     }
 
@@ -119,6 +125,7 @@ private:
     int cellsPerDecision;
     std::optional<std::pair<double, double>> base;   // aircraft base, see WildfireHybridCoupled
     Weather weather;
+    double firstOrderDelay;   // s, see WildfireHybridCoupled
     std::shared_ptr<WildfireHybridCoupled> model;
     std::unique_ptr<cadmium::RootCoordinator> coordinator;
 };

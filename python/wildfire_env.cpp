@@ -15,7 +15,7 @@ PYBIND11_MODULE(wildfire_env, m)
             py::arg("wind_speed_10m") = py::none(), py::arg("wind_direction") = py::none());
 
     py::class_<WildfireEnvironment>(m, "WildfireEnvironment")
-        .def(py::init<std::string, double, int, std::optional<std::pair<double, double>>, Weather>(), py::arg("config_path"), py::arg("horizon") = 72000.0, py::arg("cells_per_decision") = 5, py::arg("base") = py::none(), py::arg("weather") = Weather())
+        .def(py::init<std::string, double, int, std::optional<std::pair<double, double>>, Weather, double>(), py::arg("config_path"), py::arg("horizon") = 72000.0, py::arg("cells_per_decision") = 5, py::arg("base") = py::none(), py::arg("weather") = Weather(), py::arg("first_order_delay") = 0.0)
         .def("reset", &WildfireEnvironment::reset)
         .def("step", &WildfireEnvironment::step, py::arg("target_cell_ids") = std::vector<std::string>{})
         .def("time", &WildfireEnvironment::time)

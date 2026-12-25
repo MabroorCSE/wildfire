@@ -19,6 +19,7 @@ struct AverageState
     std::unordered_set<std::string> ignitedAtLastDecision;
 
     double time;              // s, sim time of this model's last event
+    double firstDecisionTime; // s, when the aircraft first becomes available; inf once that has passed
     double nextDispatchTime;  // s, when the pending orders go out; inf if no decision is waiting
     double percentCellsIgnited;
     double reward;            // -(cells newly ignited between the last two decision points)
@@ -30,10 +31,13 @@ struct AverageState
     int ignitionsSinceHold;   // cells ignited on the whole map since that decision
     int ignitionsToWaitFor;   // ask again after this many (set at the hold, see ignitionsBeforeAskingAgain)
 
-    //The first decision point is t = 0: its dispatch is at dispatchDelay, so orders chosen at t = 0 go out right away.
-    explicit AverageState(double dispatchDelay)
-        : lastStateByCell(), ignitedAtLastDecision(), time(0.0), nextDispatchTime(dispatchDelay),
-          percentCellsIgnited(0.0), reward(0.0), decisionNeeded(true), done(false), dispatchCount(0),
+    //The first decision point is at firstOrderDelay. If that is 0 it is already open at the start, with its dispatch at
+    //dispatchDelay, so orders chosen at t = 0 go out right away.
+    AverageState(double dispatchDelay, double firstOrderDelay)
+        : lastStateByCell(), ignitedAtLastDecision(), time(0.0),
+          firstDecisionTime(firstOrderDelay > 0.0 ? firstOrderDelay : std::numeric_limits<double>::infinity()),
+          nextDispatchTime(firstOrderDelay > 0.0 ? std::numeric_limits<double>::infinity() : dispatchDelay),
+          percentCellsIgnited(0.0), reward(0.0), decisionNeeded(firstOrderDelay <= 0.0), done(false), dispatchCount(0),
           holding(false), ignitionsSinceHold(0), ignitionsToWaitFor(1) {}
 };
 
@@ -88,7 +92,7 @@ inline bool shouldAskAgain(const AverageState& s)
 }
 
 //RL-environment side of the hybrid model. Tracks the state every cell last published, and is where decisions happen.
-//Event-driven: a decision point is t = 0, every time the aircraft reports ready (readyIn, end of refill), and,
+//Event-driven: a decision point is the first order delay (default t = 0), every time the aircraft reports ready (readyIn, end of refill), and,
 //while the aircraft holds, when shouldAskAgain() says so (checked when cells publish). At a
 //decision point it computes the reward since the last one and sets decisionNeeded; the driver (rl_environment.hpp)
 //stops there, chooses orders with requestActions(), and a dispatch dispatchDelay later sends them to the aircraft.
@@ -109,8 +113,9 @@ public:
     double cellArea;             // m², same as the cells'
     int cellsPerDecision;  // how many cells topDangerousCells() / frontTargets() pick
 
-    explicit AverageAtomic(const std::string& id, NeighbourIds neighbourIds, double horizon = 72000.0, int cellsPerDecision = 1)
-        : cadmium::Atomic<AverageState>(id, AverageState(dispatchDelay)),
+    explicit AverageAtomic(const std::string& id, NeighbourIds neighbourIds, double horizon = 72000.0, int cellsPerDecision = 1,
+        double firstOrderDelay = 0.0)
+        : cadmium::Atomic<AverageState>(id, AverageState(dispatchDelay, firstOrderDelay)),
           horizon(horizon), neighbourIds(std::move(neighbourIds)), cellArea(cellAreaOf(this->neighbourIds)), cellsPerDecision(cellsPerDecision)
     {
         cellStateIn = addInBigPort<cadmium::celldevs::CellStateMessage<std::string, State>>("cellStateIn");
@@ -184,8 +189,9 @@ public:
 
     void internalTransition(AverageState& s) const override
     {
-        s.time += timeAdvance(s);
-        if (s.time >= s.nextDispatchTime)
+        const double due = nextEventTime(s);
+        s.time = std::max(s.time, due);   // the exact time, not a sum that could round to just before it
+        if (due == s.nextDispatchTime)
         {
             s.holding = pendingActions.empty();
             s.ignitionsToWaitFor = pendingIgnitionsToWaitFor;
@@ -193,6 +199,15 @@ public:
             s.decisionNeeded = false;
             s.nextDispatchTime = std::numeric_limits<double>::infinity();
             s.dispatchCount++;
+            return;
+        }
+        if (due == s.firstDecisionTime)
+        {
+            //The aircraft is available: first decision. No reward yet, so the cells burned so far count in the first one.
+            s.firstDecisionTime = std::numeric_limits<double>::infinity();
+            s.decisionNeeded = true;
+            s.nextDispatchTime = s.time + dispatchDelay;
+            s.ignitionsSinceHold = 0;
             return;
         }
         //the horizon: last reward, then nothing more
@@ -230,7 +245,7 @@ public:
 
     void output(const AverageState& s) const override
     {
-        if (s.time + timeAdvance(s) >= s.nextDispatchTime)
+        if (nextEventTime(s) == s.nextDispatchTime)
         {
             for (const auto& targetCellId : pendingActions)
             {
@@ -239,19 +254,25 @@ public:
         }
     }
 
-    //Next own event: the pending dispatch, else the horizon, else nothing.
+    //Time left until this model's next own event; none once the horizon has passed.
     [[nodiscard]] double timeAdvance(const AverageState& s) const override
     {
         if (s.done)
         {
             return std::numeric_limits<double>::infinity();
         }
-        return std::max(0.0, std::min(s.nextDispatchTime, horizon) - s.time);
+        return std::max(0.0, nextEventTime(s) - s.time);
     }
 
 private:
     mutable std::vector<std::string> pendingActions;
     mutable int pendingIgnitionsToWaitFor = std::numeric_limits<int>::max();
+
+    //When this model's next own event is due: the first decision, a pending dispatch or the horizon.
+    [[nodiscard]] double nextEventTime(const AverageState& s) const
+    {
+        return std::min({s.firstDecisionTime, s.nextDispatchTime, horizon});
+    }
 
     //Opens a decision point now: reward since the last one, then the driver stops and asks the agent.
     static void startDecision(AverageState& s)
