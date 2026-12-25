@@ -11,6 +11,8 @@ from tensorboardX import SummaryWriter
 import wildfire_env
 
 CONFIG_PATH = "config/train_medium_wind_small.json"
+# Average fire spread day in Ontario, early afternoon (Podur & Wotton 2011, Table 1). None = the map's own wind.
+WEATHER = wildfire_env.Weather(temperature=22.5, relative_humidity=52.0, wind_speed_10m=12.8, wind_direction=None)
 HORIZON = 72000.0   # s of sim time per episode; a step lasts until the aircraft is ready again
 EPISODES = 1
 LEARNING_RATE = 0.3
@@ -116,7 +118,7 @@ def run_episode(env: wildfire_env.WildfireEnvironment, q_table: dict, epsilon: f
 
 def main():
     config_path = sys.argv[1] if len(sys.argv) > 1 else CONFIG_PATH
-    env = wildfire_env.WildfireEnvironment(config_path, HORIZON, CELLS_PER_DECISION)
+    env = wildfire_env.WildfireEnvironment(config_path, HORIZON, CELLS_PER_DECISION, weather=WEATHER)
     q_table = {}
 
     os.makedirs("logs", exist_ok=True)

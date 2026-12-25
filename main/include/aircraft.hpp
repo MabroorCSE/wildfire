@@ -6,6 +6,7 @@
 #include <cadmium/core/modeling/atomic.hpp>
 #include <cadmium/celldevs/core/msg.hpp>
 #include "cell_command.hpp"
+#include "map_layout.hpp"
 #include "state.hpp"
 #include <cmath>
 #include <algorithm>
@@ -37,15 +38,6 @@ struct AircraftState
 inline std::ostream& operator<<(std::ostream& os, const AircraftState& s)
 {
     return os << s.x << "," << s.y << "," << s.targetX << "," << s.targetY << "," << s.waterLeft << "," << static_cast<int>(s.phase) << "," << s.sigma;
-}
-
-//ids come from config, '_' is assumed present
-inline std::pair<double, double> parseCellId(const std::string& id)
-{
-    size_t i = id.find('_');
-    double x = std::stod(id.substr(0, i));
-    double y = std::stod(id.substr(i+1));
-    return {x, y};
 }
 
 class Aircraft : public cadmium::Atomic<AircraftState>
@@ -142,6 +134,15 @@ class Aircraft : public cadmium::Atomic<AircraftState>
 
         //Where the aircraft is now (base while idle); used to forecast its arrival time at a target.
         [[nodiscard]] std::pair<double, double> position() const { return {state.x, state.y}; }
+
+        //Seconds for a full trip from base to a target at (x, y): fly out, drop a full load, fly back, refill.
+        //Same rules as the transitions above, so it matches when readyOut is sent after an order from base.
+        [[nodiscard]] double roundTripTime(double x, double y) const
+        {
+            const double flight = std::hypot(x - baseX, y - baseY) / speed;
+            const double drop = std::min(dropAmount, tankSize) / flowRate;
+            return flight + drop + flight + refillTime;
+        }
 
         double dropVolume(const AircraftState& s) const{
             return std::min(dropAmount, s.waterLeft);

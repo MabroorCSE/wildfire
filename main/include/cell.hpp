@@ -20,7 +20,8 @@ class Cell : public cadmium::celldevs::AsymmCell<State, double>
 {
 public:
     cadmium::Port<CellCommand> commandIn;
-    Weather weather;   // drives drying; defaults in drying.hpp
+    Weather weather;   // drives drying; set by WildfireHybridCoupled
+    double cellArea = 0.0;   // m², set by WildfireHybridCoupled from the map
 
     Cell(const std::string& id, const std::shared_ptr<const cadmium::celldevs::AsymmCellConfig<State, double>>& config)
         : cadmium::celldevs::AsymmCell<State, double>(id, config)
@@ -45,7 +46,7 @@ public:
         {
             if (cmd.targetCellId == this->id)
             {
-                nextState.moistureOneHour = wetFineFuel(nextState, cmd.litresDropped);
+                nextState.moistureOneHour = wetFineFuel(nextState, cmd.litresDropped, cellArea);
             }
         }
 
@@ -157,7 +158,7 @@ public:
         }
         else if (state.burnoutTime == std::numeric_limits<double>::infinity())
         {
-            state.burnoutTime = state.ignitionTime + burnDuration(state, neighborhood);
+            state.burnoutTime = state.ignitionTime + burnDuration(state, neighborhood, equilibriumMoisture(weather));
             state.sigma = 0.0;
         }
         else if (this->clock >= state.burnoutTime)

@@ -26,10 +26,15 @@ struct AverageState
     bool done;                // the horizon has been reached
     long dispatchCount;
 
+    bool holding;             // the last decision sent no order, so the aircraft is idle at base
+    int ignitionsSinceHold;   // cells ignited on the whole map since that decision
+    int ignitionsToWaitFor;   // ask again after this many (set at the hold, see ignitionsBeforeAskingAgain)
+
     //The first decision point is t = 0: its dispatch is at dispatchDelay, so orders chosen at t = 0 go out right away.
     explicit AverageState(double dispatchDelay)
         : lastStateByCell(), ignitedAtLastDecision(), time(0.0), nextDispatchTime(dispatchDelay),
-          percentCellsIgnited(0.0), reward(0.0), decisionNeeded(true), done(false), dispatchCount(0) {}
+          percentCellsIgnited(0.0), reward(0.0), decisionNeeded(true), done(false), dispatchCount(0),
+          holding(false), ignitionsSinceHold(0), ignitionsToWaitFor(1) {}
 };
 
 inline std::ostream& operator<<(std::ostream& os, const AverageState& s)
@@ -69,8 +74,22 @@ inline size_t countNewlyIgnited(const std::unordered_set<std::string>& ignitedNo
     return count;
 }
 
+//Reason to ask again: the fire has grown as much as was forecast for one aircraft round trip.
+inline bool fireGrewEnough(const AverageState& s)
+{
+    return s.ignitionsSinceHold >= s.ignitionsToWaitFor;
+}
+
+//While the aircraft holds: should the agent be asked again now? Every reason goes here, joined with ||.
+//Later: a high-priority cell is burning or about to.
+inline bool shouldAskAgain(const AverageState& s)
+{
+    return s.holding && fireGrewEnough(s);
+}
+
 //RL-environment side of the hybrid model. Tracks the state every cell last published, and is where decisions happen.
-//Event-driven: a decision point is t = 0 and every time the aircraft reports ready (readyIn, end of refill). At a
+//Event-driven: a decision point is t = 0, every time the aircraft reports ready (readyIn, end of refill), and,
+//while the aircraft holds, when shouldAskAgain() says so (checked when cells publish). At a
 //decision point it computes the reward since the last one and sets decisionNeeded; the driver (rl_environment.hpp)
 //stops there, chooses orders with requestActions(), and a dispatch dispatchDelay later sends them to the aircraft.
 //A last event at `horizon` ends the episode (done) and computes the final reward.
@@ -82,15 +101,17 @@ public:
     cadmium::Port<CellCommand> dropIn;   // the aircraft's actual drops, to wet this model's copy of the cell
     cadmium::Port<CellCommand> cellCommandOut;
     double horizon;
-    Weather weather;   // must match the cells' weather (cell.hpp); both use the defaults in drying.hpp
+    Weather weather;   // same as the cells'; both are set by WildfireHybridCoupled
     //Gap between a decision point and its dispatch. Not physical: it lets the driver stop the simulation after
     //the decision point and before the dispatch, to choose the orders.
     static constexpr double dispatchDelay = 1e-3;
+    NeighbourIds neighbourIds;   // each cell's neighbours on this map, for the front forecast
+    double cellArea;             // m², same as the cells'
     int cellsPerDecision;  // how many cells topDangerousCells() / frontTargets() pick
 
-    explicit AverageAtomic(const std::string& id, double horizon = 72000.0, int cellsPerDecision = 1)
+    explicit AverageAtomic(const std::string& id, NeighbourIds neighbourIds, double horizon = 72000.0, int cellsPerDecision = 1)
         : cadmium::Atomic<AverageState>(id, AverageState(dispatchDelay)),
-          horizon(horizon), cellsPerDecision(cellsPerDecision)
+          horizon(horizon), neighbourIds(std::move(neighbourIds)), cellArea(cellAreaOf(this->neighbourIds)), cellsPerDecision(cellsPerDecision)
     {
         cellStateIn = addInBigPort<cadmium::celldevs::CellStateMessage<std::string, State>>("cellStateIn");
         readyIn = addInPort<std::string>("readyIn");
@@ -98,9 +119,12 @@ public:
         cellCommandOut = addOutPort<CellCommand>("cellCommandOut");
     }
 
-    void requestActions(const std::vector<std::string>& targetCellIds) const
+    //No targets = hold: the agent is asked again after ignitionsToWaitFor new ignitions (default: never).
+    void requestActions(const std::vector<std::string>& targetCellIds,
+        int ignitionsToWaitFor = std::numeric_limits<int>::max()) const
     {
         pendingActions = targetCellIds;
+        pendingIgnitionsToWaitFor = ignitionsToWaitFor;
     }
 
     [[nodiscard]] double lastPercentIgnited() const { return state.percentCellsIgnited; }
@@ -147,14 +171,15 @@ public:
     //Forecast ignition time of every unburnt cell next to the fire, soonest first (front_forecast.hpp).
     [[nodiscard]] std::vector<FrontCell> frontForecast() const
     {
-        return forecastFront(state.lastStateByCell, state.time, weather);
+        return forecastFront(state.lastStateByCell, neighbourIds, state.time, weather);
     }
 
     //The cellsPerDecision soonest front cells an aircraft at (fromX, fromY) flying at `speed` reaches while
-    //they are still unburnt, leaving at the next dispatch. Call at a decision point.
-    [[nodiscard]] std::vector<std::string> frontTargets(double fromX, double fromY, double speed) const
+    //they are still unburnt, leaving at the next dispatch. Call at a decision point, with that point's
+    //frontForecast(): the forecast is slow, so the caller runs it once and passes it in.
+    [[nodiscard]] std::vector<std::string> frontTargets(const std::vector<FrontCell>& front, double fromX, double fromY, double speed) const
     {
-        return soonestReachableFrontCells(frontForecast(), state.nextDispatchTime, fromX, fromY, speed, cellsPerDecision);
+        return soonestReachableFrontCells(front, state.nextDispatchTime, fromX, fromY, speed, cellsPerDecision);
     }
 
     void internalTransition(AverageState& s) const override
@@ -162,6 +187,8 @@ public:
         s.time += timeAdvance(s);
         if (s.time >= s.nextDispatchTime)
         {
+            s.holding = pendingActions.empty();
+            s.ignitionsToWaitFor = pendingIgnitionsToWaitFor;
             pendingActions.clear();
             s.decisionNeeded = false;
             s.nextDispatchTime = std::numeric_limits<double>::infinity();
@@ -178,6 +205,11 @@ public:
         s.time += e;
         for (const auto& msg : cellStateIn->getBag())
         {
+            auto it = s.lastStateByCell.find(msg->cellId);
+            if (it != s.lastStateByCell.end() && !it->second.ignited && msg->state->ignited)
+            {
+                s.ignitionsSinceHold++;
+            }
             s.lastStateByCell[msg->cellId] = *msg->state;
         }
         //An unburnt cell only publishes at ignition, so apply the drop here too (same rule as the cell),
@@ -187,14 +219,12 @@ public:
             auto it = s.lastStateByCell.find(drop.targetCellId);
             if (it != s.lastStateByCell.end())
             {
-                applyDropToCopy(it->second, burningNeighbours(s.lastStateByCell, it->second), drop.litresDropped, s.time, weather);
+                applyDropToCopy(it->second, burningNeighbours(s.lastStateByCell, neighbourIds, it->first), drop.litresDropped, cellArea, s.time, weather);
             }
         }
-        if (!readyIn->empty() && !s.done)
+        if (!s.done && (!readyIn->empty() || shouldAskAgain(s)))
         {
-            takeSample(s);
-            s.decisionNeeded = true;
-            s.nextDispatchTime = s.time + dispatchDelay;
+            startDecision(s);
         }
     }
 
@@ -221,6 +251,17 @@ public:
 
 private:
     mutable std::vector<std::string> pendingActions;
+    mutable int pendingIgnitionsToWaitFor = std::numeric_limits<int>::max();
+
+    //Opens a decision point now: reward since the last one, then the driver stops and asks the agent.
+    static void startDecision(AverageState& s)
+    {
+        takeSample(s);
+        s.decisionNeeded = true;
+        s.nextDispatchTime = s.time + dispatchDelay;
+        s.holding = false;
+        s.ignitionsSinceHold = 0;
+    }
 
     //Reward = -(cells ignited since the last decision point), then that point moves to now.
     //The t = 0 decision takes no sample, so the cells that start ignited count in the first reward (as before).

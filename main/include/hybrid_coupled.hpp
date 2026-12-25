@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <cadmium/core/modeling/coupled.hpp>
 #include <cadmium/celldevs/asymm/coupled.hpp>
@@ -14,6 +15,66 @@ inline std::shared_ptr<cadmium::celldevs::AsymmCell<State, double>> addWildfireC
 {
     return std::make_shared<Cell>(cellId, cellConfig);
 }
+
+//Reads every cell's neighbour ids (itself excluded) from the built Cell-DEVS grid, for the front forecast.
+//Sorted, so runs are repeatable.
+inline NeighbourIds readNeighbourIds(cadmium::Coupled& grid)
+{
+    NeighbourIds neighbourIds;
+    for (const auto& [name, component] : grid.getComponents())
+    {
+        auto cell = std::dynamic_pointer_cast<Cell>(component);
+        if (cell == nullptr)
+        {
+            continue;
+        }
+        std::vector<std::string>& ids = neighbourIds[cell->getId()];
+        for (const auto& [neighbourId, data] : cell->getNeighborhood())
+        {
+            if (neighbourId != cell->getId())
+            {
+                ids.push_back(neighbourId);
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+    }
+    return neighbourIds;
+}
+
+//Tells every cell its ground area, which turns litres into mm of water, and the weather, which dries it.
+inline void setConditions(cadmium::Coupled& grid, double cellArea, const Weather& weather)
+{
+    for (const auto& [name, component] : grid.getComponents())
+    {
+        if (auto cell = std::dynamic_pointer_cast<Cell>(component))
+        {
+            cell->cellArea = cellArea;
+            cell->weather = weather;
+        }
+    }
+}
+
+//The fire grid read from a map file. `weather` sets every cell's wind (or the map's own is kept, if not given) and its
+//starting 1-hour moisture.
+class WildfireGrid : public cadmium::celldevs::AsymmCellDEVSCoupled<State, double>
+{
+public:
+    WildfireGrid(const std::string& id, const std::string& configFilePath, const Weather& weather)
+        : cadmium::celldevs::AsymmCellDEVSCoupled<State, double>(id, addWildfireCell, configFilePath), weather(weather) {}
+
+    //Called for each cell while the map loads; changing the wind here means the cell starts with it.
+    std::shared_ptr<cadmium::celldevs::CellConfig<std::string, State, double>> loadCellConfig(
+        const std::string& configId, const nlohmann::json& cellConfig) const override
+    {
+        auto config = AsymmCellDEVSCoupled::loadCellConfig(configId, cellConfig);
+        applyWind(config->state, weather);
+        config->state.moistureOneHour = equilibriumMoisture(weather);   // fuel that has settled in this weather
+        return config;
+    }
+
+private:
+    Weather weather;
+};
 
 //Hybrid DEVS/Cell-DEVS coupled model: the wildfire Cell-DEVS grid, the RL-side AverageAtomic
 //(percent on fire, reward, orders) and one Aircraft. Orders go RL -> aircraft -> cells, so a drop
@@ -29,15 +90,23 @@ public:
     std::shared_ptr<AverageAtomic> averageModel;
     std::shared_ptr<Aircraft> aircraft;
 
-    WildfireHybridCoupled(const std::string& id, const std::string& configFilePath, double horizon = 72000.0, int cellsPerDecision = 1, double baseX = 505000, double baseY = 5000600, double tankSize = 1000, double flowRate = 500 , double refillTime = 120)
+    //base = where the aircraft refills (x, y) in the map's metres; if not given, 2 km east of the middle of the map (FTTN 15
+    //suggests adding a filling point when the average distance passes 2 km).
+    //Aircraft: a Bell 212 with a belly tank (NRCan guide GLC-X-35): 1400 L; refill + drop take 108 s in total (1.8 min,
+    //Table 7-1), of which the drop is 1400 L / 500 L/s = 2.8 s (flow rate estimated). Speed: 50 m/s, the guide says about 51.
+    WildfireHybridCoupled(const std::string& id, const std::string& configFilePath, double horizon = 72000.0, int cellsPerDecision = 1, std::optional<std::pair<double, double>> base = std::nullopt, const Weather& weather = Weather(), double tankSize = 1400, double flowRate = 500, double refillTime = 105.2)
         : cadmium::Coupled(id)
     {
-        auto wildfire = std::make_shared<cadmium::celldevs::AsymmCellDEVSCoupled<State, double>>(
-            wildfireId, addWildfireCell, configFilePath);
+        auto wildfire = std::make_shared<WildfireGrid>(wildfireId, configFilePath, weather);
         wildfire->buildModel();
         addComponent(wildfire);
 
-        averageModel = std::make_shared<AverageAtomic>(averageModelId, horizon, cellsPerDecision);
+        const NeighbourIds neighbourIds = readNeighbourIds(*wildfire);
+        setConditions(*wildfire, cellAreaOf(neighbourIds), weather);
+        const auto [baseX, baseY] = base.value_or(baseEastOfCentre(neighbourIds, 2000.0));
+
+        averageModel = std::make_shared<AverageAtomic>(averageModelId, neighbourIds, horizon, cellsPerDecision);
+        averageModel->weather = weather;
         aircraft = std::make_shared<Aircraft>(aircraftId, baseX, baseY, tankSize, flowRate, refillTime);
         
         addComponent(averageModel);

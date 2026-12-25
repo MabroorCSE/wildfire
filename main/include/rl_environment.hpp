@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -9,19 +10,20 @@
 
 //Step-by-step driver for the hybrid model, used by the pybind11 bindings (python/wildfire_env.cpp).
 //Event-driven: one step runs the simulation one event at a time until the next decision point (the aircraft
-//reports ready) or the horizon. So a step lasts one aircraft round trip, not a fixed time.
+//reports ready, or the fire has grown enough during a hold) or the horizon. So a step has no fixed length.
 class WildfireEnvironment
 {
 public:
-    explicit WildfireEnvironment(std::string configFilePath, double horizon = 72000.0, int cellsPerDecision = 1)
-        : configFilePath(std::move(configFilePath)), horizon(horizon), cellsPerDecision(cellsPerDecision)
+    explicit WildfireEnvironment(std::string configFilePath, double horizon = 72000.0, int cellsPerDecision = 1,
+        std::optional<std::pair<double, double>> base = std::nullopt, const Weather& weather = Weather())
+        : configFilePath(std::move(configFilePath)), horizon(horizon), cellsPerDecision(cellsPerDecision), base(base), weather(weather)
     {
         reset();
     }
 
     double reset()
     {
-        model = std::make_shared<WildfireHybridCoupled>("wildfireEnv", configFilePath, horizon, cellsPerDecision);
+        model = std::make_shared<WildfireHybridCoupled>("wildfireEnv", configFilePath, horizon, cellsPerDecision, base, weather);
         coordinator = std::make_unique<cadmium::RootCoordinator>(model);
         coordinator->start();
         //Run the t = 0 events (every cell publishes its start state) but stop before the first dispatch,
@@ -30,13 +32,20 @@ public:
         return model->averageModel->lastPercentIgnited();
     }
 
-    //targetCellIds: cells to drop on (0 to N), empty means no order. Runs until the next decision point
-    //(the dispatch has gone out and the aircraft is ready again) or the horizon.
+    //targetCellIds: cells to drop on (0 to N), empty means hold. Runs until the next decision point (the dispatch has
+    //gone out, then the aircraft is ready again or a hold ends, see shouldAskAgain) or the horizon.
     //Returns (% burned, reward since the last decision point, done).
     std::tuple<double, double, bool> step(std::vector<std::string> targetCellIds)
     {
         const auto& average = *model->averageModel;
-        average.requestActions(targetCellIds);
+        if (targetCellIds.empty())
+        {
+            average.requestActions({}, ignitionsToWaitFor());
+        }
+        else
+        {
+            average.requestActions(targetCellIds);
+        }
         const long dispatchesBefore = average.dispatchCount();
         while (!average.done() && !(average.dispatchCount() > dispatchesBefore && average.decisionNeeded()))
         {
@@ -75,8 +84,7 @@ public:
     //Soonest front cells the aircraft reaches before the fire (see AverageAtomic::frontTargets).
     std::vector<std::string> frontTargets() const
     {
-        auto [x, y] = model->aircraft->position();
-        return model->averageModel->frontTargets(x, y, model->aircraft->speed);
+        return frontTargets(model->averageModel->frontForecast());
     }
 
     void close()
@@ -85,9 +93,32 @@ public:
     }
 
 private:
+    //Same, with a forecast that was already run.
+    std::vector<std::string> frontTargets(const std::vector<FrontCell>& front) const
+    {
+        auto [x, y] = model->aircraft->position();
+        return model->averageModel->frontTargets(front, x, y, model->aircraft->speed);
+    }
+
+    //For a hold: the ignitions forecast during the round trip the aircraft would have flown, to the soonest cell it
+    //reaches before the fire (or the soonest cell of all, if it reaches none in time).
+    int ignitionsToWaitFor() const
+    {
+        const auto front = model->averageModel->frontForecast();
+        if (front.empty())
+        {
+            return 1;
+        }
+        const auto reachable = frontTargets(front);
+        const auto [x, y] = parseCellId(reachable.empty() ? front.front().cellId : reachable.front());
+        return ignitionsBeforeAskingAgain(front, model->averageModel->time(), model->aircraft->roundTripTime(x, y));
+    }
+
     std::string configFilePath;
     double horizon;
     int cellsPerDecision;
+    std::optional<std::pair<double, double>> base;   // aircraft base, see WildfireHybridCoupled
+    Weather weather;
     std::shared_ptr<WildfireHybridCoupled> model;
     std::unique_ptr<cadmium::RootCoordinator> coordinator;
 };

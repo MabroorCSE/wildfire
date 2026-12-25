@@ -60,7 +60,7 @@ struct State
         , sigma(0.0)                //time advance
         , spreadDir(0)              //direction that the fire is coming from
         , rateOfSpread(0.0)       //rate of spread of fire from that direction
-        , moistureOneHour(5.0)          //dead fuel < 6 mm thick (twigs, litter), % moisture
+        , moistureOneHour(13.6)         //dead fuel < 6 mm thick (twigs, litter), % moisture; set from the weather when the map loads (hybrid_coupled.hpp)
         , moistureTenHour(6.0)          //dead fuel 6-25 mm thick (small branches), % moisture
         , moistureHundredHour(7.0)      //dead fuel 25-75 mm thick (larger branches), % moisture
         , moistureLiveHerbaceous(30.0)  //living grasses and plants, % moisture

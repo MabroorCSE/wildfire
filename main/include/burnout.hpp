@@ -38,10 +38,10 @@ inline double residenceTime(const State& s)
 //Driouche 2020, arXiv:2009.00695), plus the residence time so that this neighbour ignites before the cell dies.
 //The neighbours are taken as DRY (our choice): water on a neighbour must not make this cell burn longer.
 //`neighborhood` = the cell's Cell-DEVS neighbourhood, which includes the cell itself.
+//`dryMoisture` = 1-hour moisture (%) of fuel that got no water.
 inline double burnDuration(const State& cell, const std::unordered_map<std::string,
-    cadmium::celldevs::NeighborData<State, double>>& neighborhood)
+    cadmium::celldevs::NeighborData<State, double>>& neighborhood, double dryMoisture)
 {
-    const double dryMoisture = State().moistureOneHour;
     double slowest = 0.0;
     for (const auto& [neighborId, neighborData] : neighborhood)
     {

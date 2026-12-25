@@ -2,15 +2,8 @@
 
 #include <cmath>
 #include "state.hpp"
-
-//Weather used by the drying equations. The defaults are a hot, dry fire day: at 30 °C, 17 % humidity gives an
-//equilibrium moisture of about 5 %, the 1-h moisture every cell starts at (state.hpp).
-struct Weather
-{
-    double temperature = 30.0;       // °C
-    double relativeHumidity = 17.0;  // %
-    double windSpeed = 6.0;          // km/h
-};
+#include "weather.hpp"
+#include "wind.hpp"
 
 //s, how often a wet cell next to the fire updates its moisture and spread rate. Shared by the cell and the forecast.
 inline constexpr double dryingRecheckInterval = 600.0;
@@ -25,28 +18,31 @@ inline double equilibriumMoisture(const Weather& w)
 }
 
 //Drying time constant tau in SECONDS: the time to lose about 63 % of the extra moisture (hourly FFMC rate).
-inline double dryingTimeConstant(const Weather& w)
+//windSpeed10m in km/h: the FFMC equations use the wind at 10 m, not the one near the flames.
+inline double dryingTimeConstant(const Weather& w, double windSpeed10m)
 {
     const double h  = w.relativeHumidity / 100.0;
     const double k0 = 0.424 * (1.0 - std::pow(h, 1.7))
-                    + 0.0694 * std::sqrt(w.windSpeed) * (1.0 - std::pow(h, 8.0));
+                    + 0.0694 * std::sqrt(windSpeed10m) * (1.0 - std::pow(h, 8.0));
     const double kd = 0.0579 * k0 * std::exp(0.0365 * w.temperature);   // per hour, base 10
     return 3600.0 / (kd * std::log(10.0));                              // ln 10: base 10 -> base e
 }
 
 //Moisture (%) after `elapsed` seconds of drying, starting from `moisture`. Not scaled by fuel load (assumption).
-//Drying only: fuel already at or below equilibrium is returned unchanged.
-inline double driedMoisture(double moisture, double elapsed, const Weather& w)
+inline double driedMoisture(double moisture, double elapsed, const Weather& w, double windSpeed10m)
 {
     const double Ed = equilibriumMoisture(w);
-    if (moisture <= Ed) return moisture;
-    return Ed + (moisture - Ed) * std::exp(-elapsed / dryingTimeConstant(w));
+    return Ed + (moisture - Ed) * std::exp(-elapsed / dryingTimeConstant(w, windSpeed10m));
 }
 
 //Brings a cell's 1-hour moisture up to date: dries it for the time since its last update.
+//Drying only: fuel already at or below equilibrium stays unchanged.
 inline void dryToNow(State& s, double now, const Weather& w)
 {
-    s.moistureOneHour = driedMoisture(s.moistureOneHour, now - s.lastMoistureUpdate, w);
+    if (s.moistureOneHour > equilibriumMoisture(w))
+    {
+        s.moistureOneHour = driedMoisture(s.moistureOneHour, now - s.lastMoistureUpdate, w, windAt10m(s));
+    }
     s.lastMoistureUpdate = now;
 }
 

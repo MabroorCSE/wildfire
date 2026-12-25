@@ -5,6 +5,10 @@ cmake_minimum_required(VERSION 3.16)
 set(projectName "wildfire")
 
 project(${projectName})
+# Optimised build unless another type is asked for (e.g. -DCMAKE_BUILD_TYPE=Debug). Same results, several times faster.
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin)
 add_subdirectory(main)
