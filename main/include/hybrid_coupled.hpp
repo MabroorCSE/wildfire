@@ -55,7 +55,7 @@ inline void setConditions(cadmium::Coupled& grid, double cellArea, const Weather
 }
 
 //The fire grid read from a map file. `weather` sets every cell's wind (or the map's own is kept, if not given) and its
-//starting 1-hour moisture.
+//starting dead fuel moistures (1-, 10- and 100-hour).
 class WildfireGrid : public cadmium::celldevs::AsymmCellDEVSCoupled<State, double>
 {
 public:
@@ -69,6 +69,10 @@ public:
         auto config = AsymmCellDEVSCoupled::loadCellConfig(configId, cellConfig);
         applyWind(config->state, weather);
         config->state.moistureOneHour = equilibriumMoisture(weather);   // fuel that has settled in this weather
+        //Thicker fuel holds a bit more water: 1-hour value + 1 and + 2 points (NWCG PMS 437, Dead Fuel Moisture Content:
+        //add 1-2 % for 10-hour and 2-4 % for 100-hour). Constant during a fire: drops and drying only change the 1-hour one.
+        config->state.moistureTenHour = config->state.moistureOneHour + 1.0;
+        config->state.moistureHundredHour = config->state.moistureOneHour + 2.0;
         return config;
     }
 
