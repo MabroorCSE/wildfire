@@ -29,16 +29,16 @@ inline Spread spreadBetween(const State& from, const State& to)
     double slope;
     double aspect;
 
-    //aspect = the direction between the two centre points that is uphill
+    //aspect = the compass direction the slope faces, i.e. downhill (BehavePlus: max slope spread is at aspect + 180)
     if (elevationChange < 0)
     {
         slope = -100 * elevationChange / distance;
-        aspect = direction + 180;
+        aspect = direction;          // going downhill: the slope faces the way we are going
     }
     else
     {
         slope = 100 * elevationChange / distance;
-        aspect = direction;
+        aspect = direction + 180;    // going uphill: the slope faces back toward the burning cell
     }
 
     FuelModels fuelModels;
