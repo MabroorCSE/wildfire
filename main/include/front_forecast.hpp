@@ -149,6 +149,25 @@ inline std::vector<FrontCell> forecastFront(const std::unordered_map<std::string
     return front;
 }
 
+//Whether fire could still spread into this cell now: it is unburnt, and not too wet for the fire model to carry fire in from
+//at least one neighbour (burning or not). False once a cell is soaked, and true again after it has dried enough.
+//Asks the fire model instead of comparing with a fixed limit, because the limit depends on the fuel. One cell at a time, so a
+//drop that covers several cells can check each of them.
+inline bool canStillBurn(const std::string& cellId, const std::unordered_map<std::string, State>& lastStateByCell,
+    const NeighbourIds& neighbourIds, double now, const Weather& weather)
+{
+    State cell = lastStateByCell.at(cellId);   // a copy, to dry it up to now
+    if (cell.ignited)
+    {
+        return false;
+    }
+    dryToNow(cell, now, weather);
+    const auto& ids = neighbourIds.at(cellId);
+    return std::any_of(ids.begin(), ids.end(), [&](const std::string& neighbourId) {
+        return spreadBetween(lastStateByCell.at(neighbourId), cell).rate > 0.0;
+    });
+}
+
 //How many new ignitions to wait for after a hold before asking the agent again: the number of front cells forecast to
 //ignite within `window` seconds from now. A fast fire gives a bigger number, a slow one a smaller number.
 //At least 1, so the next ignition always counts when none is forecast in the window.

@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,26 @@ inline double cellAreaOf(const NeighbourIds& neighbourIds)
         throw std::runtime_error("Cannot work out the cell size: the map needs at least two rows and two columns");
     }
     return area;
+}
+
+//Cells on the outline of the map: they have fewer neighbours than a cell in the middle. Works for any map shape. Same rule
+//as edge_cells() in python/random_fires.py.
+inline std::unordered_set<std::string> edgeCells(const NeighbourIds& neighbourIds)
+{
+    size_t full = 0;   // neighbours of a cell in the middle
+    for (const auto& [cellId, ids] : neighbourIds)
+    {
+        full = std::max(full, ids.size());
+    }
+    std::unordered_set<std::string> edge;
+    for (const auto& [cellId, ids] : neighbourIds)
+    {
+        if (ids.size() < full)
+        {
+            edge.insert(cellId);
+        }
+    }
+    return edge;
 }
 
 //Default aircraft base (where it refills) when none is given: `distance` metres east of the middle of the map. For a real

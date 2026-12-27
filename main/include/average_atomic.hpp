@@ -11,6 +11,7 @@
 #include <cadmium/celldevs/core/msg.hpp>
 #include "cell_command.hpp"
 #include "front_forecast.hpp"
+#include "map_layout.hpp"
 #include "state.hpp"
 
 struct AverageState
@@ -78,6 +79,15 @@ inline size_t countNewlyIgnited(const std::unordered_set<std::string>& ignitedNo
     return count;
 }
 
+//Whether the fire has ever been on the map's edge. `ignited` stays true after a cell burns out, so this never goes back to false.
+inline bool reachedEdge(const std::unordered_map<std::string, State>& lastStateByCell, const std::unordered_set<std::string>& edge)
+{
+    return std::any_of(edge.begin(), edge.end(), [&lastStateByCell](const std::string& cellId) {
+        auto it = lastStateByCell.find(cellId);
+        return it != lastStateByCell.end() && it->second.ignited;
+    });
+}
+
 //Reason to ask again: the fire has grown as much as was forecast for one aircraft round trip.
 inline bool fireGrewEnough(const AverageState& s)
 {
@@ -110,13 +120,14 @@ public:
     //the decision point and before the dispatch, to choose the orders.
     static constexpr double dispatchDelay = 1e-3;
     NeighbourIds neighbourIds;   // each cell's neighbours on this map, for the front forecast
+    std::unordered_set<std::string> edge;   // cells on the map's edge: a fire that gets there counts as lost
     double cellArea;             // m², same as the cells'
     int cellsPerDecision;  // how many cells topDangerousCells() / frontTargets() pick
 
     explicit AverageAtomic(const std::string& id, NeighbourIds neighbourIds, double horizon = 72000.0, int cellsPerDecision = 1,
         double firstOrderDelay = 0.0)
         : cadmium::Atomic<AverageState>(id, AverageState(dispatchDelay, firstOrderDelay)),
-          horizon(horizon), neighbourIds(std::move(neighbourIds)), cellArea(cellAreaOf(this->neighbourIds)), cellsPerDecision(cellsPerDecision)
+          horizon(horizon), neighbourIds(std::move(neighbourIds)), edge(edgeCells(this->neighbourIds)), cellArea(cellAreaOf(this->neighbourIds)), cellsPerDecision(cellsPerDecision)
     {
         cellStateIn = addInBigPort<cadmium::celldevs::CellStateMessage<std::string, State>>("cellStateIn");
         readyIn = addInPort<std::string>("readyIn");
@@ -177,6 +188,23 @@ public:
     [[nodiscard]] std::vector<FrontCell> frontForecast() const
     {
         return forecastFront(state.lastStateByCell, neighbourIds, state.time, weather);
+    }
+
+    //Whether fire could still spread into this cell now (front_forecast.hpp).
+    [[nodiscard]] bool canStillBurn(const std::string& cellId) const
+    {
+        return ::canStillBurn(cellId, state.lastStateByCell, neighbourIds, state.time, weather);
+    }
+
+    //How the fire stands now. "lost": it reached the map's edge, and the map cannot show what happens beyond it (permanent;
+    //the run still goes on to the horizon). "stopped": no cell is forecast to ignite any more. "burning": neither yet.
+    [[nodiscard]] std::string outcome() const
+    {
+        if (reachedEdge(state.lastStateByCell, edge))
+        {
+            return "lost";
+        }
+        return frontForecast().empty() ? "stopped" : "burning";
     }
 
     //The cellsPerDecision soonest front cells an aircraft at (fromX, fromY) flying at `speed` reaches while

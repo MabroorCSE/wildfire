@@ -71,6 +71,18 @@ public:
         return model->averageModel->ignitedCellIds();
     }
 
+    //False if the cell has ignited or is too wet to burn right now (see canStillBurn in front_forecast.hpp).
+    bool canStillBurn(const std::string& cellId) const
+    {
+        return model->averageModel->canStillBurn(cellId);
+    }
+
+    //"lost", "stopped" or "burning" (see AverageAtomic::outcome).
+    std::string outcome() const
+    {
+        return model->averageModel->outcome();
+    }
+
     std::vector<std::string> topDangerousCells() const
     {
         return model->averageModel->topDangerousCells();
