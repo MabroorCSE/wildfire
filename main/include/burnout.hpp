@@ -5,8 +5,8 @@
 #include <string>
 #include <unordered_map>
 #include <behave/surface.h>
-#include <behave/fuelModels.h>
 #include <cadmium/celldevs/core/utility.hpp>
+#include "fuel_table.hpp"
 #include "spread.hpp"
 #include "state.hpp"
 
@@ -23,7 +23,7 @@ inline bool isBurning(const State& s, double now)
 //so the wind and slope passed here do not matter.
 inline double residenceTime(const State& s)
 {
-    FuelModels fuelModels;
+    const FuelModels& fuelModels = standardFuelModels();
     Surface surface(fuelModels);
     surface.updateSurfaceInputs(s.fuelModelNumber, s.moistureOneHour, s.moistureTenHour, s.moistureHundredHour,
         s.moistureLiveHerbaceous, s.moistureLiveWoody, FractionUnits::Percent,

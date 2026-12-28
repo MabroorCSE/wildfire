@@ -105,6 +105,14 @@ public:
         return frontTargets(model->averageModel->frontForecast());
     }
 
+    //The fire's forecast arrival at the cells up to maxSteps away from it, until `until` (s, absolute sim time), soonest first.
+    //aircraftFirst counts the aircraft's flight from where it is now (see AverageAtomic::forecastAhead).
+    std::vector<AheadCell> forecastAhead(int maxSteps, double until) const
+    {
+        const auto [x, y] = model->aircraft->position();
+        return model->averageModel->forecastAhead(maxSteps, until, x, y, model->aircraft->speed);
+    }
+
     void close()
     {
         coordinator->stop();

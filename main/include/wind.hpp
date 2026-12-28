@@ -1,7 +1,7 @@
 #pragma once
 
-#include <behave/fuelModels.h>
 #include <behave/windAdjustmentFactor.h>
+#include "fuel_table.hpp"
 #include "state.hpp"
 #include "weather.hpp"
 
@@ -17,7 +17,7 @@ inline constexpr double crownRatioFraction = 0.40;
 inline double flameWindRatio(int fuelModelNumber)
 {
     constexpr double tenMetresToTwentyFeet = 1.0 / 1.15;   // Turner & Lawson 1978, in Andrews 2012
-    FuelModels fuelModels;
+    const FuelModels& fuelModels = standardFuelModels();
     const double depth = fuelModels.getFuelbedDepth(fuelModelNumber, LengthUnits::Feet);
     if (depth <= 0.0)
     {

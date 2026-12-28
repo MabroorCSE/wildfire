@@ -3,7 +3,7 @@
 #include <cfloat>
 #include <cmath>
 #include <behave/surface.h>
-#include <behave/fuelModels.h>
+#include "fuel_table.hpp"
 #include "state.hpp"
 
 //How fire spreads from one burning cell into a neighbouring cell.
@@ -41,7 +41,7 @@ inline Spread spreadBetween(const State& from, const State& to)
         aspect = direction + 180;    // going uphill: the slope faces back toward the burning cell
     }
 
-    FuelModels fuelModels;
+    const FuelModels& fuelModels = standardFuelModels();
     Surface surface(fuelModels);
     surface.updateSurfaceInputsForTwoFuelModels(
         from.fuelModelNumber,

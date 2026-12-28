@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <behave/fuelModels.h>
+#include "fuel_table.hpp"
 #include "state.hpp"
 
 //Returns a cell's new 1-hour moisture (%) after `litres` of water land on it (cellArea in m²).
@@ -13,7 +13,7 @@ inline double wetFineFuel(const State& s, double litres, double cellArea)
     const double ffmcFuelLoad   = 0.25;    // kg/m², fine-fuel load FFMC was calibrated on
     const double maxMoisture    = 250.0;   // %, FFMC upper limit
 
-    FuelModels fuelModels;
+    const FuelModels& fuelModels = standardFuelModels();
     double fuelLoad = fuelModels.getFuelLoadOneHour(s.fuelModelNumber, LoadingUnits::KilogramsPerSquareMeter);
     if (fuelLoad <= 0.0) return s.moistureOneHour;     // non-burnable fuel (no 1-h load): nothing to wet
 

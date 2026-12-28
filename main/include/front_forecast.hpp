@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -179,6 +181,132 @@ inline int ignitionsBeforeAskingAgain(const std::vector<FrontCell>& front, doubl
     return std::max(1, static_cast<int>(expected));
 }
 
+//Whether an aircraft leaving (fromX, fromY) at departureTime, flying at `speed`, gets to a cell before the fire does.
+inline bool aircraftGetsThereFirst(double cellX, double cellY, double fireArrival, double departureTime, double fromX, double fromY, double speed)
+{
+    return departureTime + std::hypot(cellX - fromX, cellY - fromY) / speed < fireArrival;
+}
+
+//An unburnt cell on or beyond the front: how far it is from the fire, and when the fire is forecast to get there.
+struct AheadCell
+{
+    std::string cellId;
+    int steps;             // 1 = touches a burning cell, 2 = touches a step-1 cell, ...
+    double arrivalTime;    // s, absolute sim time
+    bool aircraftFirst;    // an aircraft leaving at the next dispatch gets there before the fire
+};
+
+//How many steps every unburnt cell is from the nearest burning one, up to maxSteps. Counts cells only, not time.
+inline std::unordered_map<std::string, int> stepsFromFire(const std::unordered_map<std::string, State>& lastStateByCell,
+    const NeighbourIds& neighbourIds, double now, int maxSteps)
+{
+    std::unordered_map<std::string, int> steps;
+    std::queue<std::string> toVisit;
+    for (const auto& [cellId, cell] : lastStateByCell)
+    {
+        if (isBurning(cell, now))
+        {
+            steps[cellId] = 0;
+            toVisit.push(cellId);
+        }
+    }
+    while (!toVisit.empty())
+    {
+        const std::string cellId = toVisit.front();
+        toVisit.pop();
+        if (steps.at(cellId) == maxSteps)
+        {
+            continue;
+        }
+        for (const std::string& neighbourId : neighbourIds.at(cellId))
+        {
+            if (!lastStateByCell.at(neighbourId).ignited && steps.try_emplace(neighbourId, steps.at(cellId) + 1).second)
+            {
+                toVisit.push(neighbourId);
+            }
+        }
+    }
+    std::erase_if(steps, [](const auto& item) { return item.second == 0; });
+    return steps;
+}
+
+//When the fire would reach `to` through `from`, a cell forecast to ignite at `ignitionTime`. Same rules as the cells:
+//`to` dries meanwhile, and `from` must not burn out first.
+inline double forecastThrough(const std::string& fromId, double ignitionTime, const std::string& toId,
+    const std::unordered_map<std::string, State>& lastStateByCell, const NeighbourIds& neighbourIds, const Weather& weather)
+{
+    State from = lastStateByCell.at(fromId);   // a copy that has ignited
+    const State& to = lastStateByCell.at(toId);
+    from.ignited = true;
+    from.ignitionTime = ignitionTime;
+    //A cell always burns long enough to reach its dry neighbours (burnDuration), so work it out for a wet one only.
+    if (isStillDrying(to, weather))
+    {
+        double slowest = 0.0;
+        for (const std::string& neighbourId : neighbourIds.at(fromId))
+        {
+            State neighbour = lastStateByCell.at(neighbourId);
+            neighbour.moistureOneHour = std::min(neighbour.moistureOneHour, equilibriumMoisture(weather));
+            const Spread spread = spreadBetween(from, neighbour);
+            if (spread.rate > 0.0)
+            {
+                slowest = std::max(slowest, spread.distance / spread.rate);
+            }
+        }
+        from.burnoutTime = ignitionTime + burnDurationScale * (slowest + residenceTime(from));
+    }
+    return forecastIgnition(to, {{fromId, &from}}, weather);
+}
+
+//Forecasts when the fire reaches the cells up to maxSteps away from it, if no more water is dropped. Starts from the
+//front forecast and spreads outward, always continuing from the cell that ignites soonest (Dijkstra's algorithm), so each cell
+//gets the time of the fire's fastest way there. Stops at `until` (s, absolute). aircraftFirst is left false.
+//Sorted soonest first (ties by id, so runs are repeatable).
+inline std::vector<AheadCell> forecastAhead(const std::unordered_map<std::string, State>& lastStateByCell,
+    const NeighbourIds& neighbourIds, double now, const Weather& weather, int maxSteps,
+    double until = std::numeric_limits<double>::infinity())
+{
+    const auto steps = stepsFromFire(lastStateByCell, neighbourIds, now, maxSteps);
+    using Arrival = std::pair<double, std::string>;   // time, cell id
+    std::priority_queue<Arrival, std::vector<Arrival>, std::greater<Arrival>> next;   // soonest on top
+    std::unordered_map<std::string, double> best;     // soonest arrival found so far
+    for (const FrontCell& cell : forecastFront(lastStateByCell, neighbourIds, now, weather))
+    {
+        best[cell.cellId] = cell.ignitionTime;
+        next.emplace(cell.ignitionTime, cell.cellId);
+    }
+    std::vector<AheadCell> ahead;
+    while (!next.empty() && next.top().first <= until)
+    {
+        const auto [time, cellId] = next.top();
+        next.pop();
+        if (time > best.at(cellId))
+        {
+            continue;   // a faster way was found after this one was queued
+        }
+        ahead.push_back(AheadCell{cellId, steps.at(cellId), time, false});
+        for (const std::string& neighbourId : neighbourIds.at(cellId))
+        {
+            if (!steps.contains(neighbourId))
+            {
+                continue;   // ignited already, or too far
+            }
+            const auto known = best.find(neighbourId);
+            if (known != best.end() && known->second <= time)
+            {
+                continue;   // the fire is there already
+            }
+            const double arrival = forecastThrough(cellId, time, neighbourId, lastStateByCell, neighbourIds, weather);
+            if (arrival < std::numeric_limits<double>::infinity() && (known == best.end() || arrival < known->second))
+            {
+                best[neighbourId] = arrival;
+                next.emplace(arrival, neighbourId);
+            }
+        }
+    }
+    return ahead;
+}
+
 //The `count` soonest front cells the aircraft reaches before the fire does: arrival = departureTime + flight time
 //from (fromX, fromY) at `speed`, and the cell must still be unburnt then (arrival < forecast ignition).
 inline std::vector<std::string> soonestReachableFrontCells(const std::vector<FrontCell>& front, double departureTime,
@@ -191,8 +319,7 @@ inline std::vector<std::string> soonestReachableFrontCells(const std::vector<Fro
         {
             break;
         }
-        const double arrival = departureTime + std::hypot(cell.x - fromX, cell.y - fromY) / speed;
-        if (arrival < cell.ignitionTime)
+        if (aircraftGetsThereFirst(cell.x, cell.y, cell.ignitionTime, departureTime, fromX, fromY, speed))
         {
             targets.push_back(cell.cellId);
         }

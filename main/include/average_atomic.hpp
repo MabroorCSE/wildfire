@@ -207,6 +207,19 @@ public:
         return frontForecast().empty() ? "stopped" : "burning";
     }
 
+    //Forecast arrival of the fire at every cell up to maxSteps away from it, soonest first (front_forecast.hpp), and whether an
+    //aircraft at (fromX, fromY) flying at `speed` gets there first, leaving at the next dispatch. Call at a decision point.
+    [[nodiscard]] std::vector<AheadCell> forecastAhead(int maxSteps, double until, double fromX, double fromY, double speed) const
+    {
+        auto ahead = ::forecastAhead(state.lastStateByCell, neighbourIds, state.time, weather, maxSteps, until);
+        for (AheadCell& cell : ahead)
+        {
+            const State& at = state.lastStateByCell.at(cell.cellId);
+            cell.aircraftFirst = aircraftGetsThereFirst(at.x, at.y, cell.arrivalTime, state.nextDispatchTime, fromX, fromY, speed);
+        }
+        return ahead;
+    }
+
     //The cellsPerDecision soonest front cells an aircraft at (fromX, fromY) flying at `speed` reaches while
     //they are still unburnt, leaving at the next dispatch. Call at a decision point, with that point's
     //frontForecast(): the forecast is slow, so the caller runs it once and passes it in.
