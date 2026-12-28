@@ -43,12 +43,13 @@ def fire_config_path(config_dir: str, seed: int) -> str:
     return os.path.join(config_dir, f"fire_{seed}.json")
 
 
-def write_fires(map_path: str, seeds: range, config_dir: str) -> None:
-    """One map file per fire, with the start cell that its seed gives."""
+def write_fires(map_path: str, seeds: range, config_dir: str, later_fires: int = 0) -> None:
+    """One map file per seed, with the start cell and the `later_fires` later fires that the seed gives."""
     cells = random_fires.load_cells(map_path)
     for seed in seeds:
         start_cells = random_fires.pick_start_cells(random.Random(seed), cells, 1)
-        random_fires.write_fire_config(map_path, start_cells, fire_config_path(config_dir, seed))
+        later = random_fires.pick_later_fires(seed, cells, start_cells, later_fires)
+        random_fires.write_fire_config(map_path, start_cells, fire_config_path(config_dir, seed), later)
 
 
 def weather_of_fire(cells: dict[str, dict], seed: int) -> wildfire_env.Weather:
@@ -84,14 +85,14 @@ def run_fire(job: Job) -> Result:
 
 
 def print_table(results: list[Result], fires: int) -> None:
-    """One row per strategy and delay."""
-    print(f"{'strategy':<14}{'delay (h)':>10}{'stopped':>9}{'lost':>6}{'burning':>9}{'lost on arrival':>17}{'mean cells':>12}{'drops':>7}   (of {fires} fires)")
+    """One row per strategy and delay. Cells burned is the main score (it is the agent's reward), so it comes first."""
+    print(f"{'strategy':<14}{'delay (h)':>10}{'mean cells burned':>19}{'stopped':>9}{'lost':>6}{'burning':>9}{'lost on arrival':>17}{'drops':>7}   (of {fires} fires)")
     for strategy, delay in dict.fromkeys((r.strategy, r.delay_hours) for r in results):
         group = [r for r in results if (r.strategy, r.delay_hours) == (strategy, delay)]
         count = lambda outcome: sum(r.outcome == outcome for r in group)
         on_arrival = sum(r.outcome_on_arrival == "lost" for r in group)
         mean_cells = sum(r.cells_burned for r in group) / len(group)
-        print(f"{strategy:<14}{delay:>10g}{count('stopped'):>9}{count('lost'):>6}{count('burning'):>9}{on_arrival:>17}{mean_cells:>12.1f}{sum(r.drops for r in group):>7}")
+        print(f"{strategy:<14}{delay:>10g}{mean_cells:>19.1f}{count('stopped'):>9}{count('lost'):>6}{count('burning'):>9}{on_arrival:>17}{sum(r.drops for r in group):>7}")
 
 
 def write_csv(results: list[Result], path: str) -> None:
@@ -108,6 +109,7 @@ def main() -> None:
     parser.add_argument("--delays", type=float, nargs="+", default=[2, 4, 6, 8, 10, 12], help="hours before the first order")
     parser.add_argument("--fires", type=int, default=20, help="number of random fires, one per seed")
     parser.add_argument("--first-seed", type=int, default=0, help="seed of the first fire; e.g. 20 gives 20 fires that seeds 0-19 did not")
+    parser.add_argument("--later-fires", type=int, default=0, help="extra fires per seed that start after t = 0")
     parser.add_argument("--map", default=MAP_PATH)
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2), help="fires simulated at the same time")
     parser.add_argument("--out", default="results/compare_strategies.csv")
@@ -117,7 +119,7 @@ def main() -> None:
         strategies.get_strategy(name)   # stops here if a name is wrong, not halfway through the runs
     seeds = range(args.first_seed, args.first_seed + args.fires)
     with tempfile.TemporaryDirectory() as config_dir:
-        write_fires(args.map, seeds, config_dir)
+        write_fires(args.map, seeds, config_dir, args.later_fires)
         jobs = [Job(strategy, seed, delay, args.map, config_dir) for strategy in args.strategies for delay in args.delays for seed in seeds]
         with Pool(args.workers) as pool:
             results = pool.map(run_fire, jobs, chunksize=1)
