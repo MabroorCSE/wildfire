@@ -1,8 +1,8 @@
 """Compare strategies on the same random fires, at several delays before the helicopter's first order.
 
-    PYTHONPATH=build/python python3 python/compare_strategies.py always_front finish_cell
+    PYTHONPATH=build/python python3 python/compare_strategies.py always_front finish_cell ahead:2 ahead_time:2
 
-Prints one table and writes one row per simulated fire to --out.
+Strategy names: see get_strategy() in strategies.py. Prints one table and writes one row per simulated fire to --out.
 """
 import argparse
 import csv
@@ -22,7 +22,7 @@ HORIZON = 72000.0   # s of sim time per fire (20 h)
 
 class Job(NamedTuple):
     """One fire to simulate."""
-    strategy: str      # name of a function in strategies.py
+    strategy: str      # a name that strategies.get_strategy() knows
     seed: int          # which random fire
     delay_hours: float
     map_path: str
@@ -65,7 +65,7 @@ def run_fire(job: Job) -> Result:
         fire_config_path(job.config_dir, job.seed), HORIZON,
         cells_per_decision=len(cells) + 1,   # front_targets() then lists every reachable cell, as strategies.py needs
         weather=weather_of_fire(cells, job.seed), first_order_delay=job.delay_hours * 3600.0)
-    strategy = getattr(strategies, job.strategy)
+    strategy = strategies.get_strategy(job.strategy)
 
     env.reset()
     outcome_on_arrival = env.outcome()
@@ -104,15 +104,18 @@ def write_csv(results: list[Result], path: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("strategies", nargs="+", help="names of functions in strategies.py")
+    parser.add_argument("strategies", nargs="+", help="e.g. always_front, finish_cell, ahead:3, ahead_time:2")
     parser.add_argument("--delays", type=float, nargs="+", default=[2, 4, 6, 8, 10, 12], help="hours before the first order")
-    parser.add_argument("--fires", type=int, default=20, help="number of random fires (seeds 0, 1, 2, ...)")
+    parser.add_argument("--fires", type=int, default=20, help="number of random fires, one per seed")
+    parser.add_argument("--first-seed", type=int, default=0, help="seed of the first fire; e.g. 20 gives 20 fires that seeds 0-19 did not")
     parser.add_argument("--map", default=MAP_PATH)
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2), help="fires simulated at the same time")
     parser.add_argument("--out", default="results/compare_strategies.csv")
     args = parser.parse_args()
 
-    seeds = range(args.fires)
+    for name in args.strategies:
+        strategies.get_strategy(name)   # stops here if a name is wrong, not halfway through the runs
+    seeds = range(args.first_seed, args.first_seed + args.fires)
     with tempfile.TemporaryDirectory() as config_dir:
         write_fires(args.map, seeds, config_dir)
         jobs = [Job(strategy, seed, delay, args.map, config_dir) for strategy in args.strategies for delay in args.delays for seed in seeds]

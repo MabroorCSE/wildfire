@@ -77,6 +77,13 @@ public:
             state.ignited = true;
             return burn(state, neighborhood);
         }
+        //A later fire starts here by itself, whatever the neighbours do. The small margin is for rounding of the clock.
+        if (state.startTime <= this->clock + 1e-6)
+        {
+            state.ignited = true;
+            state.ignitionTime = this->clock;
+            return burn(state, neighborhood);
+        }
         //Recompute from scratch against the current neighborhood every time, rather than carrying the
         //previous ignitionTime forward, so a change (e.g. a drop that wets this cell) is taken into account.
         //The time still counts from each neighbour's own ignition (below), so a recompute does not restart it.
@@ -144,6 +151,8 @@ public:
         {
             state.sigma = std::min(state.sigma, dryingRecheckInterval);
         }
+        //Wake up in time for a fire that starts here later (infinity if there is none).
+        state.sigma = std::min(state.sigma, state.startTime - this->clock);
         return state;
     }
 
