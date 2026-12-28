@@ -10,6 +10,7 @@
 #include <cadmium/core/modeling/atomic.hpp>
 #include <cadmium/celldevs/core/msg.hpp>
 #include "cell_command.hpp"
+#include "fire_reports.hpp"
 #include "front_forecast.hpp"
 #include "map_layout.hpp"
 #include "state.hpp"
@@ -29,8 +30,11 @@ struct AverageState
     long dispatchCount;
 
     bool holding;             // the last decision sent no order, so the aircraft is idle at base
-    int ignitionsSinceHold;   // cells ignited on the whole map since that decision
+    int ignitionsSinceHold;   // cells of known fires ignited since that decision
     int ignitionsToWaitFor;   // ask again after this many (set at the hold, see ignitionsBeforeAskingAgain)
+
+    std::vector<UnseenFire> unseen;   // fires that have started but are not reported yet
+    bool newFireKnown;                // a fire was reported or found since the last decision point
 
     //The first decision point is at firstOrderDelay. If that is 0 it is already open at the start, with its dispatch at
     //dispatchDelay, so orders chosen at t = 0 go out right away.
@@ -39,7 +43,7 @@ struct AverageState
           firstDecisionTime(firstOrderDelay > 0.0 ? firstOrderDelay : std::numeric_limits<double>::infinity()),
           nextDispatchTime(firstOrderDelay > 0.0 ? std::numeric_limits<double>::infinity() : dispatchDelay),
           percentCellsIgnited(0.0), reward(0.0), decisionNeeded(firstOrderDelay <= 0.0), done(false), dispatchCount(0),
-          holding(false), ignitionsSinceHold(0), ignitionsToWaitFor(1) {}
+          holding(false), ignitionsSinceHold(0), ignitionsToWaitFor(1), unseen(), newFireKnown(false) {}
 };
 
 inline std::ostream& operator<<(std::ostream& os, const AverageState& s)
@@ -98,7 +102,7 @@ inline bool fireGrewEnough(const AverageState& s)
 //Later: a high-priority cell is burning or about to.
 inline bool shouldAskAgain(const AverageState& s)
 {
-    return s.holding && fireGrewEnough(s);
+    return s.holding && (fireGrewEnough(s) || s.newFireKnown);
 }
 
 //RL-environment side of the hybrid model. Tracks the state every cell last published, and is where decisions happen.
@@ -156,18 +160,30 @@ public:
         return {ignited.begin(), ignited.end()};
     }
 
+    //Answers a question about the map as the aircraft knows it: fires that are not reported yet are missing (fire_reports.hpp).
+    //Everything a strategy decides with goes through this. The score (reward, % burned, outcome) uses the real map.
+    //`question` = a function of the map. The map is copied only if there is something to hide.
+    template <typename Question>
+    [[nodiscard]] auto askKnownMap(Question question) const
+    {
+        return state.unseen.empty() ? question(state.lastStateByCell) : question(knownStates(state.lastStateByCell, state.unseen));
+    }
+
     //Ranks currently-burning cells by rateOfSpread (fastest first) and returns the top cellsPerDecision ids.
     //Old targeting (TARGETING = "burning"): water on a burning cell does nothing, kept for comparison.
     [[nodiscard]] std::vector<std::string> topDangerousCells() const
     {
-        std::vector<std::pair<std::string, double>> burning;
-        for (const auto& [cellId, cellState] : state.lastStateByCell)
-        {
-            if (cellState.ignited && !cellState.burnedOut)
+        auto burning = askKnownMap([](const auto& map) {
+            std::vector<std::pair<std::string, double>> found;
+            for (const auto& [cellId, cellState] : map)
             {
-                burning.emplace_back(cellId, cellState.rateOfSpread);
+                if (cellState.ignited && !cellState.burnedOut)
+                {
+                    found.emplace_back(cellId, cellState.rateOfSpread);
+                }
             }
-        }
+            return found;
+        });
         std::sort(burning.begin(), burning.end(), [](const auto& a, const auto& b) {
             return a.second > b.second;
         });
@@ -184,34 +200,39 @@ public:
         return result;
     }
 
-    //Forecast ignition time of every unburnt cell next to the fire, soonest first (front_forecast.hpp).
+    //Forecast ignition time of every unburnt cell next to a known fire, soonest first (front_forecast.hpp).
     [[nodiscard]] std::vector<FrontCell> frontForecast() const
     {
-        return forecastFront(state.lastStateByCell, neighbourIds, state.time, weather);
+        return askKnownMap([this](const auto& map) { return forecastFront(map, neighbourIds, state.time, weather); });
     }
 
     //Whether fire could still spread into this cell now (front_forecast.hpp).
     [[nodiscard]] bool canStillBurn(const std::string& cellId) const
     {
-        return ::canStillBurn(cellId, state.lastStateByCell, neighbourIds, state.time, weather);
+        return askKnownMap([&](const auto& map) { return ::canStillBurn(cellId, map, neighbourIds, state.time, weather); });
     }
 
     //How the fire stands now. "lost": it reached the map's edge, and the map cannot show what happens beyond it (permanent;
-    //the run still goes on to the horizon). "stopped": no cell is forecast to ignite any more. "burning": neither yet.
+    //the run still goes on to the horizon). "stopped": no cell is forecast to ignite any more and no later fire is still to
+    //start. "burning": neither yet. Counts every fire, reported or not.
     [[nodiscard]] std::string outcome() const
     {
         if (reachedEdge(state.lastStateByCell, edge))
         {
             return "lost";
         }
-        return frontForecast().empty() ? "stopped" : "burning";
+        const bool fireToCome = std::any_of(state.lastStateByCell.begin(), state.lastStateByCell.end(), [this](const auto& item) {
+            return !item.second.ignited && item.second.startTime > state.time && item.second.startTime < horizon;
+        });
+        const bool spreading = !forecastFront(state.lastStateByCell, neighbourIds, state.time, weather).empty();
+        return fireToCome || spreading ? "burning" : "stopped";
     }
 
     //Forecast arrival of the fire at every cell up to maxSteps away from it, soonest first (front_forecast.hpp), and whether an
     //aircraft at (fromX, fromY) flying at `speed` gets there first, leaving at the next dispatch. Call at a decision point.
     [[nodiscard]] std::vector<AheadCell> forecastAhead(int maxSteps, double until, double fromX, double fromY, double speed) const
     {
-        auto ahead = ::forecastAhead(state.lastStateByCell, neighbourIds, state.time, weather, maxSteps, until);
+        auto ahead = askKnownMap([&](const auto& map) { return ::forecastAhead(map, neighbourIds, state.time, weather, maxSteps, until); });
         for (AheadCell& cell : ahead)
         {
             const State& at = state.lastStateByCell.at(cell.cellId);
@@ -249,6 +270,18 @@ public:
             s.decisionNeeded = true;
             s.nextDispatchTime = s.time + dispatchDelay;
             s.ignitionsSinceHold = 0;
+            s.newFireKnown = false;
+            return;
+        }
+        if (due == nextReportTime(s.unseen))
+        {
+            //A later fire is reported. If the aircraft is holding, ask the agent again now.
+            revealReported(s.unseen, s.time);
+            s.newFireKnown = true;
+            if (shouldAskAgain(s))
+            {
+                startDecision(s);
+            }
             return;
         }
         //the horizon: last reward, then nothing more
@@ -262,11 +295,14 @@ public:
         for (const auto& msg : cellStateIn->getBag())
         {
             auto it = s.lastStateByCell.find(msg->cellId);
-            if (it != s.lastStateByCell.end() && !it->second.ignited && msg->state->ignited)
-            {
-                s.ignitionsSinceHold++;
-            }
+            const bool ignitedNow = it != s.lastStateByCell.end() && !it->second.ignited && msg->state->ignited;
             s.lastStateByCell[msg->cellId] = *msg->state;
+            if (ignitedNow)
+            {
+                const Sighting sighting = noticeIgnition(s.unseen, msg->cellId, s.lastStateByCell, neighbourIds, s.time);
+                s.ignitionsSinceHold += sighting != Sighting::Unseen;
+                s.newFireKnown = s.newFireKnown || sighting == Sighting::UnseenFireFound;
+            }
         }
         //An unburnt cell only publishes at ignition, so apply the drop here too (same rule as the cell),
         //otherwise the front forecast would not see the water.
@@ -309,10 +345,10 @@ private:
     mutable std::vector<std::string> pendingActions;
     mutable int pendingIgnitionsToWaitFor = std::numeric_limits<int>::max();
 
-    //When this model's next own event is due: the first decision, a pending dispatch or the horizon.
+    //When this model's next own event is due: the first decision, a pending dispatch, a fire report or the horizon.
     [[nodiscard]] double nextEventTime(const AverageState& s) const
     {
-        return std::min({s.firstDecisionTime, s.nextDispatchTime, horizon});
+        return std::min({s.firstDecisionTime, s.nextDispatchTime, nextReportTime(s.unseen), horizon});
     }
 
     //Opens a decision point now: reward since the last one, then the driver stops and asks the agent.
@@ -323,6 +359,7 @@ private:
         s.nextDispatchTime = s.time + dispatchDelay;
         s.holding = false;
         s.ignitionsSinceHold = 0;
+        s.newFireKnown = false;
     }
 
     //Reward = -(cells ignited since the last decision point), then that point moves to now.

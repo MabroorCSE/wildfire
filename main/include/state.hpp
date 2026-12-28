@@ -28,6 +28,7 @@ struct State
     int x;
     int y;
     double startTime;     //simulation time (s) at which a fire starts in this cell by itself (a later fire); inf = never
+    double reportDelay;   //s from startTime until the aircraft hears about that fire (fire_reports.hpp)
     double ignitionTime;
     bool willIgnite;
     bool ignited;
@@ -54,6 +55,7 @@ struct State
         , x(0)                      //x value of the cell (grid coordinate in m from defined point on map)
         , y(0)                      //y value of the cell (grid coordinate in m from defined point on map)
         , startTime(INFINITY)       //time that a fire starts here by itself
+        , reportDelay(0.0)          //s until a fire that starts here is reported
         , ignitionTime(INFINITY)    //time that the cell is going to ignite
         , willIgnite(false)         //whether the fire will ignite                 
         , ignited(false)            //whether the cell has ignited yet
@@ -92,6 +94,7 @@ inline void from_json(const nlohmann::json& j, State& s)
     s.ignitionTime = s.ignited ? 0.0 : std::numeric_limits<double>::infinity();
     //Optional: a fire that starts here later than t = 0. Any number of cells can have one.
     s.startTime = j.value("startTime", std::numeric_limits<double>::infinity());
+    s.reportDelay = j.value("reportDelay", 0.0);
     s.x = j.at("x");
     s.y = j.at("y");
     s.elevation = j.at("elevation");
