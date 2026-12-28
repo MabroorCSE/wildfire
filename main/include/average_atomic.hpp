@@ -10,6 +10,7 @@
 #include <cadmium/core/modeling/atomic.hpp>
 #include <cadmium/celldevs/core/msg.hpp>
 #include "cell_command.hpp"
+#include "cell_facts.hpp"
 #include "fire_reports.hpp"
 #include "front_forecast.hpp"
 #include "map_layout.hpp"
@@ -125,13 +126,14 @@ public:
     static constexpr double dispatchDelay = 1e-3;
     NeighbourIds neighbourIds;   // each cell's neighbours on this map, for the front forecast
     std::unordered_set<std::string> edge;   // cells on the map's edge: a fire that gets there counts as lost
+    std::unordered_map<std::string, int> edgeSteps;   // steps from every cell to the edge (stepsToEdge), for the agent
     double cellArea;             // m², same as the cells'
     int cellsPerDecision;  // how many cells topDangerousCells() / frontTargets() pick
 
     explicit AverageAtomic(const std::string& id, NeighbourIds neighbourIds, double horizon = 72000.0, int cellsPerDecision = 1,
         double firstOrderDelay = 0.0)
         : cadmium::Atomic<AverageState>(id, AverageState(dispatchDelay, firstOrderDelay)),
-          horizon(horizon), neighbourIds(std::move(neighbourIds)), edge(edgeCells(this->neighbourIds)), cellArea(cellAreaOf(this->neighbourIds)), cellsPerDecision(cellsPerDecision)
+          horizon(horizon), neighbourIds(std::move(neighbourIds)), edge(edgeCells(this->neighbourIds)), edgeSteps(stepsToEdge(this->neighbourIds, edge)), cellArea(cellAreaOf(this->neighbourIds)), cellsPerDecision(cellsPerDecision)
     {
         cellStateIn = addInBigPort<cadmium::celldevs::CellStateMessage<std::string, State>>("cellStateIn");
         readyIn = addInPort<std::string>("readyIn");
@@ -153,6 +155,7 @@ public:
     [[nodiscard]] bool done() const { return state.done; }
     [[nodiscard]] long dispatchCount() const { return state.dispatchCount; }
     [[nodiscard]] double time() const { return state.time; }
+    [[nodiscard]] double nextDispatchTime() const { return state.nextDispatchTime; }   // when the aircraft leaves; inf if no decision is waiting
 
     [[nodiscard]] std::vector<std::string> ignitedCellIds() const
     {
@@ -239,6 +242,12 @@ public:
             cell.aircraftFirst = aircraftGetsThereFirst(at.x, at.y, cell.arrivalTime, state.nextDispatchTime, fromX, fromY, speed);
         }
         return ahead;
+    }
+
+    //The facts about the known fire and every unburnt cell up to maxSteps from it (cell_facts.hpp), without the aircraft's part.
+    [[nodiscard]] DecisionFacts facts(int maxSteps, const std::string& lastTarget) const
+    {
+        return askKnownMap([&](const auto& map) { return gatherFacts(map, neighbourIds, edgeSteps, state.time, weather, maxSteps, horizon, lastTarget); });
     }
 
     //The cellsPerDecision soonest front cells an aircraft at (fromX, fromY) flying at `speed` reaches while

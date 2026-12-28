@@ -135,6 +135,15 @@ class Aircraft : public cadmium::Atomic<AircraftState>
         //Where the aircraft is now (base while idle); used to forecast its arrival time at a target.
         [[nodiscard]] std::pair<double, double> position() const { return {state.x, state.y}; }
 
+        //Cell id of the last order, empty if there has been none.
+        [[nodiscard]] const std::string& lastTarget() const { return state.targetCellId; }
+
+        //Seconds to fly from where the aircraft is now to a target at (x, y). The water lands at the end of this flight.
+        [[nodiscard]] double flightTimeTo(double x, double y) const
+        {
+            return std::hypot(x - state.x, y - state.y) / speed;
+        }
+
         //Seconds for a full trip from base to a target at (x, y): fly out, drop a full load, fly back, refill.
         //Same rules as the transitions above, so it matches when readyOut is sent after an order from base.
         [[nodiscard]] double roundTripTime(double x, double y) const

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -73,6 +74,33 @@ inline std::unordered_set<std::string> edgeCells(const NeighbourIds& neighbourId
         }
     }
     return edge;
+}
+
+//How many steps every cell is from the map's edge (0 = on it, 1 = touches an edge cell, ...). `edge` = edgeCells(neighbourIds).
+//The map never changes, so work this out once and keep it.
+inline std::unordered_map<std::string, int> stepsToEdge(const NeighbourIds& neighbourIds, const std::unordered_set<std::string>& edge)
+{
+    std::unordered_map<std::string, int> steps;
+    std::queue<std::string> toVisit;
+    for (const std::string& cellId : edge)
+    {
+        steps[cellId] = 0;
+        toVisit.push(cellId);
+    }
+    while (!toVisit.empty())
+    {
+        const std::string cellId = toVisit.front();
+        toVisit.pop();
+        for (const std::string& neighbourId : neighbourIds.at(cellId))
+        {
+            //try_emplace adds the cell only if it has no number yet; the first one it gets is the smallest
+            if (steps.try_emplace(neighbourId, steps.at(cellId) + 1).second)
+            {
+                toVisit.push(neighbourId);
+            }
+        }
+    }
+    return steps;
 }
 
 //Default aircraft base (where it refills) when none is given: `distance` metres east of the middle of the map. For a real

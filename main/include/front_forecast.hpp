@@ -194,6 +194,7 @@ struct AheadCell
     int steps;             // 1 = touches a burning cell, 2 = touches a step-1 cell, ...
     double arrivalTime;    // s, absolute sim time
     bool aircraftFirst;    // an aircraft leaving at the next dispatch gets there before the fire
+    std::string cameFrom;  // the unburnt cell the fire comes through on its fastest way here; empty if straight from a burning cell
 };
 
 //How many steps every unburnt cell is from the nearest burning one, up to maxSteps. Counts cells only, not time.
@@ -270,6 +271,7 @@ inline std::vector<AheadCell> forecastAhead(const std::unordered_map<std::string
     using Arrival = std::pair<double, std::string>;   // time, cell id
     std::priority_queue<Arrival, std::vector<Arrival>, std::greater<Arrival>> next;   // soonest on top
     std::unordered_map<std::string, double> best;     // soonest arrival found so far
+    std::unordered_map<std::string, std::string> cameFrom;   // the cell that gave that arrival; none = a burning cell did
     for (const FrontCell& cell : forecastFront(lastStateByCell, neighbourIds, now, weather))
     {
         best[cell.cellId] = cell.ignitionTime;
@@ -284,7 +286,7 @@ inline std::vector<AheadCell> forecastAhead(const std::unordered_map<std::string
         {
             continue;   // a faster way was found after this one was queued
         }
-        ahead.push_back(AheadCell{cellId, steps.at(cellId), time, false});
+        ahead.push_back(AheadCell{cellId, steps.at(cellId), time, false, cameFrom[cellId]});
         for (const std::string& neighbourId : neighbourIds.at(cellId))
         {
             if (!steps.contains(neighbourId))
@@ -300,6 +302,7 @@ inline std::vector<AheadCell> forecastAhead(const std::unordered_map<std::string
             if (arrival < std::numeric_limits<double>::infinity() && (known == best.end() || arrival < known->second))
             {
                 best[neighbourId] = arrival;
+                cameFrom[neighbourId] = cellId;
                 next.emplace(arrival, neighbourId);
             }
         }

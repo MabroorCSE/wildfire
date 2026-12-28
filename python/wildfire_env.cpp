@@ -21,6 +21,40 @@ PYBIND11_MODULE(wildfire_env, m)
         .def_readonly("arrival_time", &AheadCell::arrivalTime)
         .def_readonly("aircraft_first", &AheadCell::aircraftFirst);
 
+    py::class_<CellFacts>(m, "CellFacts")
+        .def_readonly("cell_id", &CellFacts::cellId)
+        .def_readonly("steps", &CellFacts::steps)
+        .def_readonly("time_to_fire", &CellFacts::timeToFire)
+        .def_readonly("cells_behind", &CellFacts::cellsBehind)
+        .def_readonly("moisture", &CellFacts::moisture)
+        .def_readonly("time_until_can_burn", &CellFacts::timeUntilCanBurn)
+        .def_property_readonly("burning_neighbours", [](const CellFacts& c) { return c.neighbours.burning; })
+        .def_property_readonly("burnable_neighbours", [](const CellFacts& c) { return c.neighbours.canBurn; })
+        .def_property_readonly("soaked_neighbours", [](const CellFacts& c) { return c.neighbours.soaked; })
+        .def_readonly("steps_to_edge", &CellFacts::stepsToEdge)
+        .def_property_readonly("downwind_from_fire", [](const CellFacts& c) { return c.fromFire.downwind; })
+        .def_property_readonly("sideways_from_fire", [](const CellFacts& c) { return c.fromFire.sideways; })
+        .def_property_readonly("downwind_from_last_drop", [](const CellFacts& c) { return c.fromLastDrop.downwind; })
+        .def_property_readonly("sideways_from_last_drop", [](const CellFacts& c) { return c.fromLastDrop.sideways; })
+        .def_readonly("is_last_target", &CellFacts::isLastTarget)
+        .def_readonly("drops_before_fire", &CellFacts::dropsBeforeFire);
+
+    py::class_<FireFacts>(m, "FireFacts")
+        .def_readonly("cells_burned", &FireFacts::cellsBurned)
+        .def_readonly("cells_burning", &FireFacts::cellsBurning)
+        .def_readonly("ignited_last_hour", &FireFacts::ignitedLastHour)
+        .def_readonly("cells_forecast", &FireFacts::cellsForecast)
+        .def_readonly("time_to_edge", &FireFacts::timeToEdge)
+        .def_readonly("time_left", &FireFacts::timeLeft)
+        .def_readonly("wind_speed", &FireFacts::windSpeed)
+        .def_readonly("temperature", &FireFacts::temperature)
+        .def_readonly("humidity", &FireFacts::humidity)
+        .def_readonly("has_dropped", &FireFacts::hasDropped);
+
+    py::class_<DecisionFacts>(m, "DecisionFacts")
+        .def_readonly("fire", &DecisionFacts::fire)
+        .def_readonly("cells", &DecisionFacts::cells);
+
     py::class_<WildfireEnvironment>(m, "WildfireEnvironment")
         .def(py::init<std::string, double, int, std::optional<std::pair<double, double>>, Weather, double>(), py::arg("config_path"), py::arg("horizon") = 72000.0, py::arg("cells_per_decision") = 5, py::arg("base") = py::none(), py::arg("weather") = Weather(), py::arg("first_order_delay") = 0.0)
         .def("reset", &WildfireEnvironment::reset)
@@ -33,5 +67,6 @@ PYBIND11_MODULE(wildfire_env, m)
         .def("front_forecast", &WildfireEnvironment::frontForecast)
         .def("front_targets", py::overload_cast<>(&WildfireEnvironment::frontTargets, py::const_))
         .def("forecast_ahead", &WildfireEnvironment::forecastAhead, py::arg("max_steps"), py::arg("until") = std::numeric_limits<double>::infinity())
+        .def("facts", &WildfireEnvironment::facts, py::arg("max_steps") = 4)
         .def("close", &WildfireEnvironment::close);
 }

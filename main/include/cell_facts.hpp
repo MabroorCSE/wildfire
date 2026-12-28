@@ -1,0 +1,298 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include "burnout.hpp"
+#include "front_forecast.hpp"
+#include "map_layout.hpp"
+#include "state.hpp"
+#include "weather.hpp"
+#include "wind.hpp"
+
+//Facts about the fire and about single cells for the RL agent. Facts only: nothing here says which cell is a good target.
+
+//What the neighbours of one cell are doing now. Burnt-out neighbours are in none of the three counts.
+struct NeighbourCounts
+{
+    int burning = 0;   // on fire and still able to spread
+    int canBurn = 0;   // unburnt, and fire could spread into it
+    int soaked = 0;    // unburnt, but fire could not spread into it now: too wet (or fuel that never burns)
+};
+
+//Sorts the neighbours of `cellId` into the three groups of NeighbourCounts. Works for any number of neighbours.
+//`canBurn` = a function of a cell id: could fire spread into it now? The caller passes it in, so it can remember the answers.
+template <typename CanBurn>
+inline NeighbourCounts countNeighbours(const std::string& cellId, const std::unordered_map<std::string, State>& lastStateByCell,
+    const NeighbourIds& neighbourIds, double now, CanBurn canBurn)
+{
+    NeighbourCounts counts;
+    for (const std::string& neighbourId : neighbourIds.at(cellId))
+    {
+        const State& neighbour = lastStateByCell.at(neighbourId);
+        if (isBurning(neighbour, now))
+        {
+            counts.burning++;
+        }
+        else if (!neighbour.ignited)
+        {
+            if (canBurn(neighbourId))
+            {
+                counts.canBurn++;
+            }
+            else
+            {
+                counts.soaked++;
+            }
+        }
+    }
+    return counts;
+}
+
+//Seconds from now until fire could spread into this cell again, if no more water lands on it: 0 if it already could, infinity
+//if it has ignited or is still too wet `maxWait` seconds from now. At most `precision` seconds too long.
+inline double timeUntilCanBurn(const std::string& cellId, const std::unordered_map<std::string, State>& lastStateByCell,
+    const NeighbourIds& neighbourIds, double now, const Weather& weather, double maxWait, double precision = 60.0)
+{
+    const auto canBurnAfter = [&](double wait) {
+        return canStillBurn(cellId, lastStateByCell, neighbourIds, now + wait, weather);
+    };
+    if (canBurnAfter(0.0))
+    {
+        return 0.0;
+    }
+    if (!canBurnAfter(maxWait))
+    {
+        return std::numeric_limits<double>::infinity();
+    }
+    //A cell only gets drier, so there is one moment when it becomes burnable: halve the interval around it.
+    double tooWet = 0.0;
+    double dryEnough = maxWait;
+    while (dryEnough - tooWet > precision)
+    {
+        const double middle = (tooWet + dryEnough) / 2.0;
+        (canBurnAfter(middle) ? dryEnough : tooWet) = middle;
+    }
+    return dryEnough;
+}
+
+//How many drops can land on a cell before the fire gets there, if the aircraft leaves base at `departure` and does nothing else.
+//At most `maxDrops`: more than a few makes no difference, and a cell the fire never reaches has time for any number.
+//flightTime and roundTripTime (s) as in aircraft.hpp; departure and fireArrival are absolute sim times (s).
+inline int dropsBeforeFire(double flightTime, double roundTripTime, double departure, double fireArrival, int maxDrops)
+{
+    const double spare = fireArrival - (departure + flightTime);   // from the first landing to the fire
+    if (spare <= 0.0)
+    {
+        return 0;
+    }
+    return static_cast<int>(std::min(std::ceil(spare / roundTripTime), static_cast<double>(maxDrops)));
+}
+
+//For every forecast cell: how many cells the fire reaches THROUGH it, on its fastest way to each of them.
+//`ahead` = the result of forecastAhead, soonest first. It covers only what that forecast covers, so run it on the whole map.
+//Not the number of cells a drop would save: the fire can go around a wet cell, only later.
+inline std::unordered_map<std::string, int> countCellsBehind(const std::vector<AheadCell>& ahead)
+{
+    std::unordered_map<std::string, int> behind;
+    //Latest first, so a cell's own number is complete before it is added to the cell in front of it.
+    for (auto cell = ahead.rbegin(); cell != ahead.rend(); ++cell)
+    {
+        const int throughThisCell = behind[cell->cellId] + 1;   // the cells behind it, and itself
+        if (!cell->cameFrom.empty())
+        {
+            behind[cell->cameFrom] += throughThisCell;
+        }
+    }
+    return behind;
+}
+
+//Where a cell lies as seen from some point, measured along the wind instead of by compass (metres).
+struct WindOffset
+{
+    double downwind = 0.0;   // negative = upwind
+    double sideways = 0.0;   // positive = to the right when looking downwind
+};
+
+//Turns a distance east and north into a WindOffset. windFrom = degrees from north that the wind comes FROM.
+inline WindOffset alongWind(double east, double north, double windFrom)
+{
+    const double blowsTo = (windFrom + 180.0) * M_PI / 180.0;
+    const double windEast = std::sin(blowsTo);
+    const double windNorth = std::cos(blowsTo);
+    return {east * windEast + north * windNorth, east * windNorth - north * windEast};
+}
+
+//The middle of everything that has ignited, and the average wind direction there.
+struct FireCentre
+{
+    double x;
+    double y;
+    double windFrom;   // degrees from north, where the wind comes FROM
+};
+
+//Call it only when something has ignited.
+inline FireCentre fireCentre(const std::unordered_map<std::string, State>& lastStateByCell)
+{
+    double x = 0.0, y = 0.0, east = 0.0, north = 0.0;
+    int count = 0;
+    for (const auto& [cellId, cell] : lastStateByCell)
+    {
+        if (cell.ignited)
+        {
+            x += cell.x;
+            y += cell.y;
+            //Directions are averaged as arrows: the plain average of 350 and 10 degrees would be 180 instead of 0
+            east += std::sin(cell.windDirection * M_PI / 180.0);
+            north += std::cos(cell.windDirection * M_PI / 180.0);
+            count++;
+        }
+    }
+    return {x / count, y / count, std::atan2(east, north) * 180.0 / M_PI};
+}
+
+//Everything the agent is told about one cell it could drop on. Times are in seconds from now.
+//To add a fact: a field here, a line in gatherCellFacts (or facts() in rl_environment.hpp), a line in python/wildfire_env.cpp.
+struct CellFacts
+{
+    std::string cellId;     // for the order, not a fact for the network
+    int steps;              // from the fire: 1 = touches it
+    double timeToFire;      // until the fire arrives; infinity if it is not forecast to before `until`
+    int cellsBehind;        // cells the fire reaches through this one before `until` (countCellsBehind)
+    double moisture;        // %, fine fuel, dried up to now
+    double timeUntilCanBurn;   // 0 = fire could spread into it now; infinity = not before `until`
+    NeighbourCounts neighbours;
+    int stepsToEdge;        // 0 = on the map's edge
+    WindOffset fromFire;      // from the fire's centre
+    WindOffset fromLastDrop;  // from the last target; 0, 0 if there is none yet (FireFacts::hasDropped)
+    bool isLastTarget;
+    int dropsBeforeFire;    // depends on the aircraft, so filled in by rl_environment.hpp
+};
+
+//The facts about every unburnt cell up to maxSteps from the fire, in the order of their ids. `ahead` = forecastAhead for the
+//whole map up to `until`, the end of the run (s, absolute). Cells the fire is not forecast to reach are included.
+//`lastTarget` = cell id of the last order, empty if none. dropsBeforeFire is left at 0.
+inline std::vector<CellFacts> gatherCellFacts(const std::unordered_map<std::string, State>& lastStateByCell, const NeighbourIds& neighbourIds,
+    const std::unordered_map<std::string, int>& edgeSteps, const std::vector<AheadCell>& ahead, double now, const Weather& weather,
+    int maxSteps, double until, const std::string& lastTarget)
+{
+    const auto behind = countCellsBehind(ahead);
+    std::unordered_map<std::string, double> arrival;
+    for (const AheadCell& cell : ahead)
+    {
+        arrival[cell.cellId] = cell.arrivalTime;
+    }
+
+    //canStillBurn runs the fire model and neighbours share neighbours, so ask once per cell and remember the answer
+    std::unordered_map<std::string, bool> known;
+    const auto canBurn = [&](const std::string& cellId) {
+        if (!known.contains(cellId))
+        {
+            known[cellId] = canStillBurn(cellId, lastStateByCell, neighbourIds, now, weather);
+        }
+        return known.at(cellId);
+    };
+
+    const FireCentre centre = fireCentre(lastStateByCell);
+    std::vector<CellFacts> facts;
+    for (const auto& [cellId, steps] : stepsFromFire(lastStateByCell, neighbourIds, now, maxSteps))
+    {
+        const bool reached = arrival.contains(cellId);
+        State cell = lastStateByCell.at(cellId);   // a copy, to dry it up to now
+        dryToNow(cell, now, weather);
+        CellFacts f;
+        f.cellId = cellId;
+        f.steps = steps;
+        f.timeToFire = reached ? arrival.at(cellId) - now : std::numeric_limits<double>::infinity();
+        f.cellsBehind = reached ? behind.at(cellId) : 0;
+        f.moisture = cell.moistureOneHour;
+        f.timeUntilCanBurn = canBurn(cellId) ? 0.0 : timeUntilCanBurn(cellId, lastStateByCell, neighbourIds, now, weather, until - now);
+        f.neighbours = countNeighbours(cellId, lastStateByCell, neighbourIds, now, canBurn);
+        f.stepsToEdge = edgeSteps.at(cellId);
+        f.fromFire = alongWind(cell.x - centre.x, cell.y - centre.y, centre.windFrom);
+        if (!lastTarget.empty())
+        {
+            const State& last = lastStateByCell.at(lastTarget);
+            f.fromLastDrop = alongWind(cell.x - last.x, cell.y - last.y, centre.windFrom);
+        }
+        f.isLastTarget = cellId == lastTarget;
+        f.dropsBeforeFire = 0;
+        facts.push_back(f);
+    }
+    std::sort(facts.begin(), facts.end(), [](const CellFacts& a, const CellFacts& b) { return a.cellId < b.cellId; });
+    return facts;
+}
+
+//Everything the agent is told about the fire as a whole. Times are in seconds from now.
+//No wind direction: an angle on its own says nothing here, so each cell's position is given relative to the wind instead.
+struct FireFacts
+{
+    int cellsBurned = 0;       // ignited so far, burnt-out ones included
+    int cellsBurning = 0;      // still able to spread
+    int ignitedLastHour = 0;   // recent growth
+    int cellsForecast = 0;     // more cells that ignite before the end of the run if no more water is dropped
+    double timeToEdge = std::numeric_limits<double>::infinity();   // until the fire reaches the map's edge; 0 = it has; infinity = not before the end
+    double timeLeft = 0.0;     // until the end of the run
+    double windSpeed = 0.0;    // km/h at 10 m, average over the map
+    double temperature = 0.0;  // °C
+    double humidity = 0.0;     // %
+    bool hasDropped = false;   // an order has been given before (else CellFacts::fromLastDrop means nothing)
+};
+
+//The facts about the whole fire. `ahead` and `until` as in gatherCellFacts.
+inline FireFacts gatherFireFacts(const std::unordered_map<std::string, State>& lastStateByCell,
+    const std::unordered_map<std::string, int>& edgeSteps, const std::vector<AheadCell>& ahead, double now, const Weather& weather, double until)
+{
+    FireFacts f;
+    double windSum = 0.0;
+    for (const auto& [cellId, cell] : lastStateByCell)
+    {
+        windSum += windAt10m(cell);
+        if (!cell.ignited)
+        {
+            continue;
+        }
+        f.cellsBurned++;
+        f.cellsBurning += isBurning(cell, now);   // true counts as 1
+        f.ignitedLastHour += cell.ignitionTime > now - 3600.0;
+        if (edgeSteps.at(cellId) == 0)
+        {
+            f.timeToEdge = 0.0;
+        }
+    }
+    for (const AheadCell& cell : ahead)
+    {
+        if (edgeSteps.at(cell.cellId) == 0)
+        {
+            f.timeToEdge = std::min(f.timeToEdge, cell.arrivalTime - now);
+        }
+    }
+    f.cellsForecast = static_cast<int>(ahead.size());
+    f.timeLeft = until - now;
+    f.windSpeed = windSum / static_cast<double>(lastStateByCell.size());
+    f.temperature = weather.temperature;
+    f.humidity = weather.relativeHumidity;
+    return f;
+}
+
+//What the agent sees at one decision point.
+struct DecisionFacts
+{
+    FireFacts fire;
+    std::vector<CellFacts> cells;   // the cells it can choose from
+};
+
+//Both sets of facts, from one forecast of the whole map (that forecast is the slow part).
+inline DecisionFacts gatherFacts(const std::unordered_map<std::string, State>& lastStateByCell, const NeighbourIds& neighbourIds,
+    const std::unordered_map<std::string, int>& edgeSteps, double now, const Weather& weather, int maxSteps, double until,
+    const std::string& lastTarget)
+{
+    const int noStepLimit = static_cast<int>(lastStateByCell.size());   // no cell is further away than this
+    const auto ahead = forecastAhead(lastStateByCell, neighbourIds, now, weather, noStepLimit, until);
+    FireFacts fire = gatherFireFacts(lastStateByCell, edgeSteps, ahead, now, weather, until);
+    fire.hasDropped = !lastTarget.empty();
+    return {fire, gatherCellFacts(lastStateByCell, neighbourIds, edgeSteps, ahead, now, weather, maxSteps, until, lastTarget)};
+}

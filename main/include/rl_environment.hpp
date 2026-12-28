@@ -113,6 +113,24 @@ public:
         return model->averageModel->forecastAhead(maxSteps, until, x, y, model->aircraft->speed);
     }
 
+    //What the agent sees: the facts about the fire, and about each cell it can choose (every unburnt cell up to maxSteps from
+    //the fire that the aircraft reaches before the fire does). Call at a decision point.
+    DecisionFacts facts(int maxSteps) const
+    {
+        const int maxDrops = 5;   // count no further: two or three drops already soak a cell for hours
+        const double now = model->averageModel->time();
+        const double departure = model->averageModel->nextDispatchTime();
+        DecisionFacts facts = model->averageModel->facts(maxSteps, model->aircraft->lastTarget());
+        for (CellFacts& cell : facts.cells)
+        {
+            const auto [x, y] = parseCellId(cell.cellId);
+            cell.dropsBeforeFire = dropsBeforeFire(model->aircraft->flightTimeTo(x, y), model->aircraft->roundTripTime(x, y),
+                departure, now + cell.timeToFire, maxDrops);
+        }
+        std::erase_if(facts.cells, [](const CellFacts& cell) { return cell.dropsBeforeFire == 0; });
+        return facts;
+    }
+
     void close()
     {
         coordinator->stop();
