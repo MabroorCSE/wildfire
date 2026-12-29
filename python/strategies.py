@@ -55,6 +55,17 @@ def finish_cell(env: wildfire_env.WildfireEnvironment, last_target: str | None) 
     return always_front(env, last_target)
 
 
+def most_behind(env: wildfire_env.WildfireEnvironment, last_target: str | None) -> str | None:
+    """Protect the most land: of the cells touching the fire, the one with the most cells forecast to burn through it (ties:
+    soonest). Stays there until the fire is forecast never to get in. Written after seeing what the trained agent does."""
+    threatened = [cell for cell in env.facts(1).cells if math.isfinite(cell.time_to_fire)]   # facts() lists only cells the helicopter reaches in time
+    if any(cell.cell_id == last_target for cell in threatened):
+        return last_target
+    if not threatened:
+        return None
+    return min(threatened, key=lambda cell: (-cell.cells_behind, cell.time_to_fire)).cell_id
+
+
 def useful_cells(env: wildfire_env.WildfireEnvironment, forecast: list[wildfire_env.AheadCell]) -> list[wildfire_env.AheadCell]:
     """The forecast cells worth a drop now: the helicopter gets there before the fire, and they are not soaked already."""
     return [cell for cell in forecast if cell.aircraft_first and needs_another_drop(env, cell.cell_id)]
@@ -115,12 +126,12 @@ def ahead_time(hours: float) -> Strategy:
 
 
 def get_strategy(name: str) -> Strategy:
-    """ "never", "always_front", "finish_cell", "ahead:<steps>" (e.g. "ahead:3"), "ahead_time:<hours>" (e.g. "ahead_time:2") or
+    """ "never", "always_front", "finish_cell", "most_behind", "ahead:<steps>" (e.g. "ahead:3"), "ahead_time:<hours>" (e.g. "ahead_time:2") or
     "agent:<path>" for a trained agent."""
     if name.startswith("agent:"):
         import agent_strategy   # only here: it needs PyTorch, and the other strategies must work without it
         return agent_strategy.agent(name.removeprefix("agent:"))
-    plain = {"never": never, "always_front": always_front, "finish_cell": finish_cell}
+    plain = {"never": never, "always_front": always_front, "finish_cell": finish_cell, "most_behind": most_behind}
     with_number = {"ahead": (ahead, int), "ahead_time": (ahead_time, float)}
     kind, colon, number = name.partition(":")
     if kind in plain and not colon:
