@@ -115,7 +115,11 @@ def ahead_time(hours: float) -> Strategy:
 
 
 def get_strategy(name: str) -> Strategy:
-    """ "never", "always_front", "finish_cell", "ahead:<steps>" (e.g. "ahead:3") or "ahead_time:<hours>" (e.g. "ahead_time:2")."""
+    """ "never", "always_front", "finish_cell", "ahead:<steps>" (e.g. "ahead:3"), "ahead_time:<hours>" (e.g. "ahead_time:2") or
+    "agent:<path>" for a trained agent."""
+    if name.startswith("agent:"):
+        import agent_strategy   # only here: it needs PyTorch, and the other strategies must work without it
+        return agent_strategy.agent(name.removeprefix("agent:"))
     plain = {"never": never, "always_front": always_front, "finish_cell": finish_cell}
     with_number = {"ahead": (ahead, int), "ahead_time": (ahead_time, float)}
     kind, colon, number = name.partition(":")
@@ -124,4 +128,4 @@ def get_strategy(name: str) -> Strategy:
     if kind in with_number and colon:
         make, to_number = with_number[kind]
         return make(to_number(number))
-    raise ValueError(f"unknown strategy {name!r}: use {', '.join(plain)}, ahead:<steps> or ahead_time:<hours>")
+    raise ValueError(f"unknown strategy {name!r}: use {', '.join(plain)}, ahead:<steps>, ahead_time:<hours> or agent:<path>")
