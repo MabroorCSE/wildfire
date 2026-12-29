@@ -37,6 +37,7 @@ class Result(NamedTuple):
     outcome_on_arrival: str   # the same, when the helicopter becomes available
     cells_burned: int
     drops: int
+    cells_to_come: int        # cells the fire would burn in the 20 h after the horizon with no more drops (still_to_burn)
 
 
 def fire_config_path(config_dir: str, seed: int) -> str:
@@ -59,6 +60,11 @@ def weather_of_fire(cells: dict[str, dict], seed: int) -> wildfire_env.Weather:
     return wildfire_env.Weather(**random_fires.random_weather(rng))
 
 
+def still_to_burn(env: wildfire_env.WildfireEnvironment) -> set[str]:
+    """The cells the fire is forecast to burn within AFTER_END (20 h) from now if no more water is dropped. For the end of a run."""
+    return {cell.cell_id for cell in env.forecast_ahead(strategies.NO_STEP_LIMIT, env.time() + wildfire_env.AFTER_END)}
+
+
 def run_fire(job: Job) -> Result:
     """Simulate one fire from start to horizon with one strategy."""
     cells = random_fires.load_cells(job.map_path)
@@ -79,20 +85,22 @@ def run_fire(job: Job) -> Result:
         if target is not None:
             last_target = target
             drops += 1
-    result = Result(job.strategy, job.delay_hours, job.seed, env.outcome(), outcome_on_arrival, len(env.ignited_cells()), drops)
+    result = Result(job.strategy, job.delay_hours, job.seed, env.outcome(), outcome_on_arrival, len(env.ignited_cells()), drops,
+                    len(still_to_burn(env)))
     env.close()
     return result
 
 
 def print_table(results: list[Result], fires: int) -> None:
     """One row per strategy and delay. Cells burned is the main score (it is the agent's reward), so it comes first."""
-    print(f"{'strategy':<14}{'delay (h)':>10}{'mean cells burned':>19}{'stopped':>9}{'lost':>6}{'burning':>9}{'lost on arrival':>17}{'drops':>7}   (of {fires} fires)")
+    print(f"{'strategy':<14}{'delay (h)':>10}{'mean cells burned':>19}{'mean to come':>14}{'stopped':>9}{'lost':>6}{'burning':>9}{'lost on arrival':>17}{'drops':>7}   (of {fires} fires)")
     for strategy, delay in dict.fromkeys((r.strategy, r.delay_hours) for r in results):
         group = [r for r in results if (r.strategy, r.delay_hours) == (strategy, delay)]
         count = lambda outcome: sum(r.outcome == outcome for r in group)
         on_arrival = sum(r.outcome_on_arrival == "lost" for r in group)
         mean_cells = sum(r.cells_burned for r in group) / len(group)
-        print(f"{strategy:<14}{delay:>10g}{mean_cells:>19.1f}{count('stopped'):>9}{count('lost'):>6}{count('burning'):>9}{on_arrival:>17}{sum(r.drops for r in group):>7}")
+        mean_to_come = sum(r.cells_to_come for r in group) / len(group)
+        print(f"{strategy:<14}{delay:>10g}{mean_cells:>19.1f}{mean_to_come:>14.1f}{count('stopped'):>9}{count('lost'):>6}{count('burning'):>9}{on_arrival:>17}{sum(r.drops for r in group):>7}")
 
 
 def write_csv(results: list[Result], path: str) -> None:

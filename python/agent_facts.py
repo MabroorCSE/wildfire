@@ -54,6 +54,7 @@ FIRE_FACTS: dict[str, Callable[[wildfire_env.FireFacts], float]] = {
     "wind speed": lambda f: f.wind_speed / 20,
     "temperature": lambda f: (f.temperature - 22.5) / 10,
     "humidity": lambda f: (f.humidity - 50) / 25,
+    "still spreading": lambda f: float(f.still_spreading),   # 0 = the fire is stopped
     "has dropped": lambda f: float(f.has_dropped),
 }
 

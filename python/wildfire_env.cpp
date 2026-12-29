@@ -9,6 +9,8 @@ PYBIND11_MODULE(wildfire_env, m)
 {
     m.doc() = "Python bindings for the hybrid DEVS/Cell-DEVS wildfire simulation, for RL training.";
 
+    m.attr("AFTER_END") = afterEnd;   // s, see cell_facts.hpp
+
     py::class_<Weather>(m, "Weather")
         .def(py::init([](double temperature, double relativeHumidity, std::optional<double> windSpeed10m, std::optional<double> windDirection) {
             return Weather{temperature, relativeHumidity, windSpeed10m, windDirection};
@@ -49,6 +51,7 @@ PYBIND11_MODULE(wildfire_env, m)
         .def_readonly("wind_speed", &FireFacts::windSpeed)
         .def_readonly("temperature", &FireFacts::temperature)
         .def_readonly("humidity", &FireFacts::humidity)
+        .def_readonly("still_spreading", &FireFacts::stillSpreading)
         .def_readonly("has_dropped", &FireFacts::hasDropped);
 
     py::class_<DecisionFacts>(m, "DecisionFacts")

@@ -57,8 +57,9 @@ def finish_cell(env: wildfire_env.WildfireEnvironment, last_target: str | None) 
 
 def most_behind(env: wildfire_env.WildfireEnvironment, last_target: str | None) -> str | None:
     """Protect the most land: of the cells touching the fire, the one with the most cells forecast to burn through it (ties:
-    soonest). Stays there until the fire is forecast never to get in. Written after seeing what the trained agent does."""
-    threatened = [cell for cell in env.facts(1).cells if math.isfinite(cell.time_to_fire)]   # facts() lists only cells the helicopter reaches in time
+    soonest). Stays there until the fire is forecast not to get in before the end of the run. Written after seeing what the trained agent does."""
+    facts = env.facts(1)
+    threatened = [cell for cell in facts.cells if cell.time_to_fire <= facts.fire.time_left]   # facts() lists only cells the helicopter reaches in time
     if any(cell.cell_id == last_target for cell in threatened):
         return last_target
     if not threatened:

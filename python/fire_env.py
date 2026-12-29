@@ -24,7 +24,7 @@ def cell_value(cell_id: str) -> float:
 
 
 def reward_for(newly_burned: set[str]) -> float:
-    """Minus the value of the cells that burned since the last decision. Nothing else: no bonus for any tactic."""
+    """Minus the value of the cells that burned since the last decision. No bonus for any tactic."""
     return -sum(cell_value(cell_id) for cell_id in newly_burned)
 
 
@@ -36,6 +36,7 @@ class FireEnv:
         self.sim: wildfire_env.WildfireEnvironment | None = None   # the simulator of the current fire
         self.facts: wildfire_env.DecisionFacts | None = None       # what the agent sees now; None = the fire is over
         self.burned: set[str] = set()
+        self.unfinished: set[str] = set()   # cells it would still burn after the end (compare_strategies.still_to_burn)
         self.drops = 0
         self._config_dir = tempfile.TemporaryDirectory()   # the simulator reads each fire from a file
 
@@ -49,12 +50,16 @@ class FireEnv:
             cells_per_decision=len(self.cells) + 1,   # as strategies.py needs
             weather=compare_strategies.weather_of_fire(self.cells, seed), first_order_delay=delay_hours * 3600.0)
         self.burned = set(self.sim.ignited_cells())
+        self.unfinished = set()
         self.drops = 0
         self.facts = self.sim.facts(MAX_STEPS)
         return self.facts, self._info()
 
     def step(self, action: int) -> tuple[wildfire_env.DecisionFacts | None, float, bool, bool, dict]:
         """Drop on facts.cells[action], or wait if action == len(facts.cells). Runs until the next decision.
+
+        At the end of the run, the cells the fire is forecast to burn in the next 20 h without the helicopter cost as much as burned ones. Without that, keeping a
+        fire barely alive until the time is up would score as well as stopping it.
 
         Returns (facts, reward, terminated, truncated, info). `terminated` = the run is over, and facts is then None.
         `truncated` is always False: the time limit is part of the game, and the agent sees the time left.
@@ -71,6 +76,9 @@ class FireEnv:
         burned = set(self.sim.ignited_cells())
         reward = reward_for(burned - self.burned)
         self.burned = burned
+        if over:
+            self.unfinished = compare_strategies.still_to_burn(self.sim)
+            reward += reward_for(self.unfinished)
         self.facts = None if over else self.sim.facts(MAX_STEPS)
         return self.facts, reward, over, False, self._info()
 
@@ -86,4 +94,5 @@ class FireEnv:
         info = {"cells_burned": len(self.burned), "drops": self.drops}
         if self.facts is None:
             info["outcome"] = self.sim.outcome()   # "stopped", "lost" or "burning"
+            info["cells_to_come"] = len(self.unfinished)
         return info

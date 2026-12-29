@@ -63,6 +63,7 @@ def test(workers: ProcessPoolExecutor, strategy: str, fires: list[tuple[int, flo
     jobs = [compare_strategies.Job(strategy, seed, delay, compare_strategies.MAP_PATH, config_dir) for seed, delay in fires]
     results = list(workers.map(compare_strategies.run_fire, jobs))
     return {"burned": sum(r.cells_burned for r in results) / len(results),
+            "to come": sum(r.cells_to_come for r in results) / len(results),
             "stopped": sum(r.outcome == "stopped" for r in results), "lost": sum(r.outcome == "lost" for r in results)}
 
 
@@ -98,7 +99,7 @@ def train(args: argparse.Namespace, workers: ProcessPoolExecutor, folder: str, c
     curves = SummaryWriter(os.path.join("runs", "agent", args.name))
 
     updates = max(1, args.fires // args.fires_per_update)
-    best_burned = float("inf")
+    best_cost = float("inf")
     for n in range(1, updates + 1):
         started = time.perf_counter()
         first = (n - 1) * args.fires_per_update
@@ -116,6 +117,7 @@ def train(args: argparse.Namespace, workers: ProcessPoolExecutor, folder: str, c
         report = agent_ppo.update(network, optimizer, records, settings, device)
         agent_network.save_agent(latest, network, fact_list)
         report["burned in training"] = sum(r.info["cells_burned"] for r in records) / len(records)
+        report["to come in training"] = sum(r.info["cells_to_come"] for r in records) / len(records)
         report["lost in training"] = sum(r.info["outcome"] == "lost" for r in records) / len(records)
         report["decisions per fire"] = sum(len(r.actions) for r in records) / len(records)
         report["seconds playing"] = played - started
@@ -129,12 +131,13 @@ def train(args: argparse.Namespace, workers: ProcessPoolExecutor, folder: str, c
         if n % args.test_every == 0 or n == updates:
             score = test(workers, f"agent:{latest}", tuning, config_dir)
             for name, value in score.items():
-                curves.add_scalar(f"tuning/{name}", value, n * args.fires_per_update)
-                curves.add_scalar(f"tuning/{name}_finish_cell", goal[name], n * args.fires_per_update)
+                curves.add_scalar(f"tuning/{name}".replace(" ", "_"), value, n * args.fires_per_update)
+                curves.add_scalar(f"tuning/{name}_finish_cell".replace(" ", "_"), goal[name], n * args.fires_per_update)
             write_log(os.path.join(folder, "tuning.csv"), {"update": n, "fires": n * args.fires_per_update, **score})
             print(f"  tuning runs: {score}   (finish_cell: {goal})", flush=True)
-            if score["burned"] < best_burned:
-                best_burned = score["burned"]
+            cost = score["burned"] + score["to come"]   # the same as the reward: an unfinished fire is not a good result
+            if cost < best_cost:
+                best_cost = cost
                 agent_network.save_agent(best, network, fact_list)
     curves.close()
 
