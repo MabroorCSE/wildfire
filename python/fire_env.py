@@ -82,5 +82,8 @@ class FireEnv:
         self.facts = None
 
     def _info(self) -> dict:
-        """For reports only. The agent must not see it."""
-        return {"cells_burned": len(self.burned), "drops": self.drops, "outcome": self.sim.outcome()}
+        """For reports only. The agent must not see it. The outcome comes only at the end, because it takes a forecast to work out."""
+        info = {"cells_burned": len(self.burned), "drops": self.drops}
+        if self.facts is None:
+            info["outcome"] = self.sim.outcome()   # "stopped", "lost" or "burning"
+        return info

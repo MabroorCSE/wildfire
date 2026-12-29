@@ -247,7 +247,16 @@ public:
     //The facts about the known fire and every unburnt cell up to maxSteps from it (cell_facts.hpp), without the aircraft's part.
     [[nodiscard]] DecisionFacts facts(int maxSteps, const std::string& lastTarget) const
     {
-        return askKnownMap([&](const auto& map) { return gatherFacts(map, neighbourIds, edgeSteps, state.time, weather, maxSteps, horizon, lastTarget); });
+        return askKnownMap([&](const auto& map) {
+            const auto moistureLimit = [&](const std::string& cellId) {
+                if (!moistureLimits.contains(cellId))
+                {
+                    moistureLimits[cellId] = wettestThatBurns(cellId, map, neighbourIds);
+                }
+                return moistureLimits.at(cellId);
+            };
+            return gatherFacts(map, neighbourIds, edgeSteps, state.time, weather, maxSteps, horizon, lastTarget, moistureLimit);
+        });
     }
 
     //The cellsPerDecision soonest front cells an aircraft at (fromX, fromY) flying at `speed` reaches while
@@ -352,6 +361,7 @@ public:
 
 private:
     mutable std::vector<std::string> pendingActions;
+    mutable std::unordered_map<std::string, double> moistureLimits;   // wettestThatBurns of the cells asked about so far
     mutable int pendingIgnitionsToWaitFor = std::numeric_limits<int>::max();
 
     //When this model's next own event is due: the first decision, a pending dispatch, a fire report or the horizon.

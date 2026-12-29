@@ -1,7 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cfloat>
 #include <cmath>
+#include <functional>
+#include <unordered_map>
 #include <behave/surface.h>
 #include "fuel_table.hpp"
 #include "state.hpp"
@@ -14,11 +17,11 @@ struct Spread
     double direction;   // degrees from north, -180 to 180, pointing from `from` to `to`
 };
 
-//Fire physics in one place: BehavePlus (Rothermel) surface spread rate from a burning cell `from` into
+//The fire model itself: call spreadBetween (below), which remembers the answers. BehavePlus (Rothermel) surface spread rate from a burning cell `from` into
 //cell `to`, using the wind of the burning cell and the fuel and moisture of the receiving cell.
 //Used by Cell::localComputation (when to ignite) and can be called by the RL side to forecast spread.
-//Swapping the fire model (e.g. Canadian FBP) means rewriting this function.
-inline Spread spreadBetween(const State& from, const State& to)
+//Swapping the fire model (e.g. Canadian FBP) means rewriting this function, and listing its inputs in spreadInputs.
+inline Spread computeSpread(const State& from, const State& to)
 {
     //distance, direction and elevation change from the burning cell to this one
     const double deltaX = to.x - from.x;
@@ -79,4 +82,47 @@ inline Spread spreadBetween(const State& from, const State& to)
         rate = 0.0;
     }
     return {rate, distance, direction};
+}
+
+//Everything that computeSpread reads. If it starts to read something else, add that here, or old answers would be reused wrongly.
+using SpreadInputs = std::array<double, 12>;
+
+inline SpreadInputs spreadInputs(const State& from, const State& to)
+{
+    return {double(to.x) - from.x, double(to.y) - from.y, to.elevation - from.elevation,
+        double(from.fuelModelNumber), from.windSpeed, from.windDirection,
+        double(to.fuelModelNumber), to.moistureOneHour, to.moistureTenHour, to.moistureHundredHour, to.moistureLiveHerbaceous, to.moistureLiveWoody};
+}
+
+struct SpreadInputsHash
+{
+    size_t operator()(const SpreadInputs& inputs) const
+    {
+        size_t hash = 0;
+        for (const double value : inputs)
+        {
+            hash = hash * 1099511628211ULL + std::hash<double>()(value);
+            hash ^= hash >> 32;
+        }
+        return hash;
+    }
+};
+
+//computeSpread with a memory. The same inputs always give the same answer, and the forecasts ask the same questions thousands
+//of times, so each one is worked out once. Reused only if every input is exactly equal, so no result changes.
+inline Spread spreadBetween(const State& from, const State& to)
+{
+    constexpr size_t maxRemembered = 30'000;   // then start again, so that memory stays small (about 5 MB); a bigger one was no faster
+    static thread_local std::unordered_map<SpreadInputs, Spread, SpreadInputsHash> remembered;
+    const SpreadInputs inputs = spreadInputs(from, to);
+    const auto it = remembered.find(inputs);
+    if (it != remembered.end())
+    {
+        return it->second;
+    }
+    if (remembered.size() >= maxRemembered)
+    {
+        remembered.clear();
+    }
+    return remembered[inputs] = computeSpread(from, to);
 }

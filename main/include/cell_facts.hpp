@@ -52,31 +52,38 @@ inline NeighbourCounts countNeighbours(const std::string& cellId, const std::uno
     return counts;
 }
 
-//Seconds from now until fire could spread into this cell again, if no more water lands on it: 0 if it already could, infinity
-//if it has ignited or is still too wet `maxWait` seconds from now. At most `precision` seconds too long.
-inline double timeUntilCanBurn(const std::string& cellId, const std::unordered_map<std::string, State>& lastStateByCell,
-    const NeighbourIds& neighbourIds, double now, const Weather& weather, double maxWait, double precision = 60.0)
+//The highest 1-hour moisture (%) at which fire could still spread into this cell from at least one neighbour (0 = it never burns).
+//Depends on the fuel, wind and slope only, so it stays the same during a fire: work it out once per cell and keep it.
+inline double wettestThatBurns(const std::string& cellId, const std::unordered_map<std::string, State>& lastStateByCell, const NeighbourIds& neighbourIds)
 {
-    const auto canBurnAfter = [&](double wait) {
-        return canStillBurn(cellId, lastStateByCell, neighbourIds, now + wait, weather);
+    State cell = lastStateByCell.at(cellId);   // a copy, to try moistures on
+    const auto& ids = neighbourIds.at(cellId);
+    const auto burnsAt = [&](double moisture) {
+        cell.moistureOneHour = moisture;
+        return std::any_of(ids.begin(), ids.end(), [&](const std::string& id) { return spreadBetween(lastStateByCell.at(id), cell).rate > 0.0; });
     };
-    if (canBurnAfter(0.0))
+    double burns = 0.0;
+    double tooWet = 250.0;   // the most that water can give (water.hpp)
+    //Wetter fuel never burns better, so there is one limit: halve the interval around it.
+    while (tooWet - burns > 0.001)
     {
-        return 0.0;
+        const double middle = (burns + tooWet) / 2.0;
+        (burnsAt(middle) ? burns : tooWet) = middle;
     }
-    if (!canBurnAfter(maxWait))
+    return burns;
+}
+
+//Seconds until a cell that is too wet to burn now has dried to `limit` (wettestThatBurns), if no more water lands on it. Infinity
+//if it has ignited, or takes longer than `maxWait`. `cell` must be dried up to now. This is driedMoisture (drying.hpp), solved for the time.
+inline double timeUntilCanBurn(const State& cell, double limit, const Weather& weather, double maxWait)
+{
+    const double driest = equilibriumMoisture(weather);
+    if (cell.ignited || limit <= driest)
     {
         return std::numeric_limits<double>::infinity();
     }
-    //A cell only gets drier, so there is one moment when it becomes burnable: halve the interval around it.
-    double tooWet = 0.0;
-    double dryEnough = maxWait;
-    while (dryEnough - tooWet > precision)
-    {
-        const double middle = (tooWet + dryEnough) / 2.0;
-        (canBurnAfter(middle) ? dryEnough : tooWet) = middle;
-    }
-    return dryEnough;
+    const double wait = dryingTimeConstant(weather, windAt10m(cell)) * std::log((cell.moistureOneHour - driest) / (limit - driest));
+    return wait <= maxWait ? std::max(wait, 1.0) : std::numeric_limits<double>::infinity();   // at least 1 s: 0 means "can burn now"
 }
 
 //How many drops can land on a cell before the fire gets there, if the aircraft leaves base at `departure` and does nothing else.
@@ -174,10 +181,12 @@ struct CellFacts
 
 //The facts about every unburnt cell up to maxSteps from the fire, in the order of their ids. `ahead` = forecastAhead for the
 //whole map up to `until`, the end of the run (s, absolute). Cells the fire is not forecast to reach are included.
-//`lastTarget` = cell id of the last order, empty if none. dropsBeforeFire is left at 0.
+//`lastTarget` = cell id of the last order, empty if none.
+//`moistureLimit` = a function of a cell id that gives its wettestThatBurns. dropsBeforeFire is left at 0.
+template <typename MoistureLimit>
 inline std::vector<CellFacts> gatherCellFacts(const std::unordered_map<std::string, State>& lastStateByCell, const NeighbourIds& neighbourIds,
     const std::unordered_map<std::string, int>& edgeSteps, const std::vector<AheadCell>& ahead, double now, const Weather& weather,
-    int maxSteps, double until, const std::string& lastTarget)
+    int maxSteps, double until, const std::string& lastTarget, MoistureLimit moistureLimit)
 {
     const auto behind = countCellsBehind(ahead);
     std::unordered_map<std::string, double> arrival;
@@ -209,7 +218,7 @@ inline std::vector<CellFacts> gatherCellFacts(const std::unordered_map<std::stri
         f.timeToFire = reached ? arrival.at(cellId) - now : std::numeric_limits<double>::infinity();
         f.cellsBehind = reached ? behind.at(cellId) : 0;
         f.moisture = cell.moistureOneHour;
-        f.timeUntilCanBurn = canBurn(cellId) ? 0.0 : timeUntilCanBurn(cellId, lastStateByCell, neighbourIds, now, weather, until - now);
+        f.timeUntilCanBurn = canBurn(cellId) ? 0.0 : timeUntilCanBurn(cell, moistureLimit(cellId), weather, until - now);
         f.neighbours = countNeighbours(cellId, lastStateByCell, neighbourIds, now, canBurn);
         f.stepsToEdge = edgeSteps.at(cellId);
         f.fromFire = alongWind(cell.x - centre.x, cell.y - centre.y, centre.windFrom);
@@ -286,13 +295,14 @@ struct DecisionFacts
 };
 
 //Both sets of facts, from one forecast of the whole map (that forecast is the slow part).
+template <typename MoistureLimit>
 inline DecisionFacts gatherFacts(const std::unordered_map<std::string, State>& lastStateByCell, const NeighbourIds& neighbourIds,
     const std::unordered_map<std::string, int>& edgeSteps, double now, const Weather& weather, int maxSteps, double until,
-    const std::string& lastTarget)
+    const std::string& lastTarget, MoistureLimit moistureLimit)
 {
     const int noStepLimit = static_cast<int>(lastStateByCell.size());   // no cell is further away than this
     const auto ahead = forecastAhead(lastStateByCell, neighbourIds, now, weather, noStepLimit, until);
     FireFacts fire = gatherFireFacts(lastStateByCell, edgeSteps, ahead, now, weather, until);
     fire.hasDropped = !lastTarget.empty();
-    return {fire, gatherCellFacts(lastStateByCell, neighbourIds, edgeSteps, ahead, now, weather, maxSteps, until, lastTarget)};
+    return {fire, gatherCellFacts(lastStateByCell, neighbourIds, edgeSteps, ahead, now, weather, maxSteps, until, lastTarget, moistureLimit)};
 }
