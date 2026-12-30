@@ -41,6 +41,7 @@ class PlayJob(NamedTuple):
     delay_hours: float
     choice_seed: int    # for the agent's random choices
     settings: agent_ppo.Settings
+    top_choices_first: int
 
 
 def play(job: PlayJob) -> agent_ppo.FireRecord:
@@ -48,7 +49,8 @@ def play(job: PlayJob) -> agent_ppo.FireRecord:
     network, fact_list = agent_network.load_agent(job.agent_path)
     random_numbers = torch.Generator().manual_seed(job.choice_seed)
     env = FireEnv()
-    record = agent_ppo.play_fire(network, fact_list, env, job.seed, job.delay_hours, random_numbers, job.settings)
+    record = agent_ppo.play_fire(network, fact_list, env, job.seed, job.delay_hours, random_numbers, job.settings,
+                                 job.top_choices_first)
     env.close()
     return record
 
@@ -56,6 +58,12 @@ def play(job: PlayJob) -> agent_ppo.FireRecord:
 def training_delay(seed: int) -> float:
     """The delay (h) of a training fire. It belongs to the seed, like the weather."""
     return random.Random(f"delay {seed}").uniform(*DELAYS)
+
+
+def top_choices_first(seed: int, share: float, most: int) -> int:
+    """How many decisions of a training fire start with the agent's top choice: 0 to `most` in a `share` of the fires, else 0."""
+    rng = random.Random(f"top choices {seed}")
+    return rng.randint(0, most) if rng.random() < share else 0
 
 
 def test(workers: ProcessPoolExecutor, strategy: str, fires: list[tuple[int, float]], config_dir: str) -> dict[str, float]:
@@ -90,7 +98,11 @@ def train(args: argparse.Namespace, workers: ProcessPoolExecutor, folder: str, c
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    network = agent_network.NETWORKS[args.network](len(fact_list.cell), len(fact_list.fire)).to(device)
+    if args.start_from is None:
+        network = agent_network.NETWORKS[args.network](len(fact_list.cell), len(fact_list.fire)).to(device)
+    else:
+        network, fact_list = agent_network.load_agent(args.start_from)   # keeps the facts it was trained with
+        network.to(device)
     optimizer = torch.optim.Adam(network.parameters(), lr=settings.learning_rate)
     with open(os.path.join(folder, "settings.json"), "w") as f:
         json.dump({**vars(args), **settings._asdict(), "cell_facts": fact_list.cell, "fire_facts": fact_list.fire}, f, indent=2)
@@ -108,13 +120,14 @@ def train(args: argparse.Namespace, workers: ProcessPoolExecutor, folder: str, c
             # Each training run (--seed) gets its own fires
             seed = args.one_fire if args.one_fire is not None else FIRST_TRAINING_SEED + args.seed * 1_000_000 + i
             delay = 6.0 if args.one_fire is not None else training_delay(seed)
-            jobs.append(PlayJob(latest, seed, delay, args.seed * 1_000_000 + i, settings))
+            jobs.append(PlayJob(latest, seed, delay, args.seed * 1_000_000 + i, settings,
+                                top_choices_first(FIRST_TRAINING_SEED + args.seed * 1_000_000 + i, args.top_choice_share, args.top_choice_most)))
         records = list(workers.map(play, jobs))
         played = time.perf_counter()
 
         for group in optimizer.param_groups:   # smaller and smaller steps toward the end
             group["lr"] = settings.learning_rate * (1 - (n - 1) / updates)
-        report = agent_ppo.update(network, optimizer, records, settings, device)
+        report = agent_ppo.update(network, optimizer, [r for r in records if len(r.actions)], settings, device)   # a fire can end before the learning starts
         agent_network.save_agent(latest, network, fact_list)
         report["burned in training"] = sum(r.info["cells_burned"] for r in records) / len(records)
         report["to come in training"] = sum(r.info["cells_to_come"] for r in records) / len(records)
@@ -150,6 +163,9 @@ def main() -> None:
     parser.add_argument("--test-every", type=int, default=20, help="updates between tests on the tuning fires")
     parser.add_argument("--seed", type=int, default=0, help="another seed = another training run, with other fires")
     parser.add_argument("--without", nargs="*", default=[], help='facts to leave out, e.g. "cells behind" "cells forecast" "fire at edge"')
+    parser.add_argument("--start-from", help="continue from this saved network (.pt), with its facts, instead of a new one")
+    parser.add_argument("--top-choice-share", type=float, default=0.0, help="share of the training fires that start with the agent's top choices")
+    parser.add_argument("--top-choice-most", type=int, default=100, help="in those fires, at most this many decisions (about 3 minutes each)")
     parser.add_argument("--network", default="CellNetwork", choices=list(agent_network.NETWORKS))
     parser.add_argument("--one-fire", type=int, help="train and test on only this fire (seed), with a delay of 6 h")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2), help="fires played at the same time")

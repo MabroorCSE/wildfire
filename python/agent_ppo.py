@@ -40,11 +40,21 @@ class FireRecord(NamedTuple):
 
 
 def play_fire(network: nn.Module, fact_list: FactList, env: FireEnv, seed: int, delay_hours: float,
-              random_numbers: torch.Generator, settings: Settings) -> FireRecord:
-    """Play one fire to the end, picking at random according to the chances the network gives."""
+              random_numbers: torch.Generator, settings: Settings, top_choices_first: int = 0) -> FireRecord:
+    """Play one fire to the end, picking at random according to the chances the network gives.
+
+    For the first `top_choices_first` decisions it takes its top choice instead, as in a test. Those are not in the record, so
+    they are not learned from; what follows is. That way it also learns to get out of the places its top choices lead to.
+    """
     neighbour_ids = {cell_id: list(cell["neighborhood"]) for cell_id, cell in env.cells.items()} if network.uses_links else None
     decisions, actions, log_chances, values, rewards = [], [], [], [], []
     facts, info = env.reset(seed=seed, delay_hours=delay_hours)
+    for _ in range(top_choices_first):
+        if facts is None:
+            break
+        with torch.no_grad():
+            scores, _value = network(agent_network.make_batch([agent_network.see(facts, fact_list, neighbour_ids)]))
+        facts, _reward, _terminated, _truncated, info = env.step(int(scores[0].argmax()))
     while facts is not None:
         decision = agent_network.see(facts, fact_list, neighbour_ids)
         with torch.no_grad():
